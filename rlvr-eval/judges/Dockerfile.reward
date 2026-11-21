@@ -1,0 +1,7 @@
+FROM python:3.12.16-slim-bookworm
+
+COPY reward-requirements.txt /opt/reward-requirements.txt
+RUN pip install --disable-pip-version-check --no-cache-dir -r /opt/reward-requirements.txt
+COPY worker.py reward_worker.py /opt/
+
+ENTRYPOINT ["python", "-E", "-B", "-u", "/opt/reward_worker.py"]

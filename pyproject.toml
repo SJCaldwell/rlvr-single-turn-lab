@@ -1,0 +1,7 @@
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.uv.workspace]
+members = ["rlvr-train", "rlvr-eval"]

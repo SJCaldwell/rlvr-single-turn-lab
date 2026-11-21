@@ -1,0 +1,8 @@
+FROM python:3.12.16-slim-bookworm
+
+RUN pip install --disable-pip-version-check --no-cache-dir numpy==2.2.6
+COPY worker.py lcb_worker.py run_lcb.py /opt/
+COPY vendor/livecodebench/testing_util.py /opt/lcb_testing_util.py
+COPY vendor/livecodebench/LICENSE /opt/LiveCodeBench-LICENSE
+
+ENTRYPOINT ["python", "-E", "-B", "-u", "/opt/lcb_worker.py"]
