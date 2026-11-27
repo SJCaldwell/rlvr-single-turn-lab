@@ -50,3 +50,25 @@ def test_flight_instruments_writes_jsonl(tmp_path):
     saved = [json.loads(line) for line in sample_path.read_text().splitlines()]
     assert len(saved) == 1
     assert saved[0]["id"] == "p1"
+
+
+def test_flight_instruments_uses_separate_wandb_step_metrics_for_async_eval(tmp_path):
+    defined: list[tuple[str, str | None]] = []
+    logged: list[tuple[dict, dict]] = []
+
+    class _FakeWandbRun:
+        def define_metric(self, name, step_metric=None):
+            defined.append((name, step_metric))
+
+        def log(self, payload, **kwargs):
+            logged.append((payload, kwargs))
+
+    logger = FlightInstruments(tmp_path, wandb_run=_FakeWandbRun())
+    assert ("eval/*", "eval/step") in defined
+    assert ("*", "train/step") in defined
+
+    logger.log_metrics(5, {"reward/mean": 0.5})
+    logger.log_eval_metrics(0, {"eval/pass@1": 0.41, "eval/pass@16": 0.76})
+
+    assert logged[0] == ({"train/step": 5, "reward/mean": 0.5}, {})
+    assert logged[1] == ({"eval/step": 0, "eval/pass@1": 0.41, "eval/pass@16": 0.76}, {})

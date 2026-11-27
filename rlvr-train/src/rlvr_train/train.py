@@ -197,7 +197,7 @@ async def train_loop(
                 prompt_tokens=result.prompt_tokens,
                 completion_tokens=result.completion_tokens,
             )
-            instruments.log_metrics(step, result.metrics)
+            instruments.log_eval_metrics(step, result.metrics)
             instruments.log_eval_samples(step, result.sample_rows)
             p1 = result.metrics["eval/pass@1"]
             pk_key = f"eval/pass@{config.eval_samples}"

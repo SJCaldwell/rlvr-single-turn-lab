@@ -65,13 +65,27 @@ class FlightInstruments:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.metrics_path = self.run_dir / "metrics.jsonl"
         self.wandb_run = wandb_run
+        if self.wandb_run is not None:
+            # Separate step metrics allow async background evals to log at their true checkpoint
+            # step even after training has advanced to later steps (without W&B dropping them).
+            self.wandb_run.define_metric("train/step")
+            self.wandb_run.define_metric("*", step_metric="train/step")
+            self.wandb_run.define_metric("eval/step")
+            self.wandb_run.define_metric("eval/*", step_metric="eval/step")
 
     def log_metrics(self, step: int, metrics: Mapping[str, float | int]) -> None:
         record = {"step": step, **dict(metrics)}
         with self.metrics_path.open("a", encoding="utf-8") as out:
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
         if self.wandb_run is not None:
-            self.wandb_run.log(dict(metrics), step=step)
+            self.wandb_run.log({"train/step": step, **dict(metrics)})
+
+    def log_eval_metrics(self, step: int, metrics: Mapping[str, float | int]) -> None:
+        record = {"step": step, **dict(metrics)}
+        with self.metrics_path.open("a", encoding="utf-8") as out:
+            out.write(json.dumps(record, ensure_ascii=False) + "\n")
+        if self.wandb_run is not None:
+            self.wandb_run.log({"eval/step": step, **dict(metrics)})
 
     def log_eval_samples(self, step: int, rows: Sequence[Mapping[str, Any]]) -> Path:
         sample_path = self.run_dir / f"eval_samples_step_{step:05d}.jsonl"
@@ -87,5 +101,5 @@ class FlightInstruments:
                 columns=columns,
                 data=[[step, *(row.get(col) for col in columns[1:])] for row in rows],
             )
-            self.wandb_run.log({"eval/samples": table}, step=step)
+            self.wandb_run.log({"eval/step": step, "eval/samples": table})
         return sample_path
