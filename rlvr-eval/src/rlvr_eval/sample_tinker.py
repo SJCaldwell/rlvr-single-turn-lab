@@ -22,8 +22,14 @@ async def sample_split(args: argparse.Namespace) -> None:
 
     tokenizer = client.get_tokenizer()
     seed = args.seed if args.seed is not None else (20261220 if args.split == "dev" else 20261120)
+    # Omit `seed` when sampling multiple completions: Tinker reuses the same seed
+    # across all sequences in a single `sample(num_samples>1)` call, producing identical copies.
     settings = tinker.SamplingParams(
-        temperature=0.8, top_p=0.95, top_k=20, max_tokens=1536, seed=seed
+        temperature=0.8,
+        top_p=0.95,
+        top_k=20,
+        max_tokens=1536,
+        seed=seed if args.samples == 1 else None,
     )
 
     async def sample_task(row: dict) -> list[dict]:
