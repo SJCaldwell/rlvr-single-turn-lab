@@ -34,21 +34,22 @@ class TrainConfig:
     base_model: str = DEFAULT_MODEL
     seed: int = 20261120
 
-    # LoRA Without Regret defaults: all linear layers (MLP + attn + unembed) & ~10x FullFT LR.
+    # LoRA Without Regret defaults: all linear layers (MLP + attn + unembed) & ~10x FullFT RL LR.
     lora_rank: int = 32
     train_mlp: bool = True
     train_attn: bool = True
     train_unembed: bool = True
-    learning_rate: float = 1e-4
+    learning_rate: float = 2e-5
     beta1: float = 0.9
     beta2: float = 0.95
+    adam_eps: float = 1e-8
     grad_clip_norm: float = 1.0
 
     # Rollout & batch settings
     num_steps: int = 100
     batch_size: int = 16
     group_size: int = 16
-    max_tokens: int = 1536
+    max_tokens: int = 2048
     temperature: float = 0.8
     top_p: float = 0.95
     top_k: int = 20
@@ -212,6 +213,7 @@ async def train_loop(
         learning_rate=config.learning_rate,
         beta1=config.beta1,
         beta2=config.beta2,
+        eps=config.adam_eps,
         grad_clip_norm=config.grad_clip_norm,
     )
     loss_cfg = _loss_fn_config(config)
@@ -418,11 +420,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-model", default=DEFAULT_MODEL)
     parser.add_argument("--seed", type=int, default=20261120)
     parser.add_argument("--lora-rank", type=int, default=32)
-    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--num-steps", type=int, default=100)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--group-size", type=int, default=16)
-    parser.add_argument("--max-tokens", type=int, default=1536)
+    parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--loss-fn", default="ppo")
     parser.add_argument("--clip-low", type=float, default=0.2)
     parser.add_argument("--clip-high", type=float, default=0.2)
