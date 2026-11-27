@@ -10,6 +10,9 @@ dependencies = [
     "wandb>=0.31.1",
 ]
 
+[project.scripts]
+rlvr-train = "rlvr_train.train:main"
+
 [tool.uv.sources]
 rlvr-eval = { workspace = true }
 

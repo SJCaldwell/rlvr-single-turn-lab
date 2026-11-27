@@ -1,0 +1,456 @@
+"""Scratch async RLVR training loop on Tinker primitives with Flight Instruments and budget guardrails."""
+
+import argparse
+import asyncio
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+import json
+from pathlib import Path
+import random
+import time
+from typing import Any
+
+import tinker
+
+from rlvr_eval.data import load_rows, prompt_messages
+from rlvr_eval.grading import Grade, grade_batch
+from rlvr_train.advantages import compute_batch_advantages
+from rlvr_train.budget import BudgetTracker, Pricing
+from rlvr_train.datum import build_rl_datum, strip_mask
+from rlvr_train.eval_hook import EvalResult, run_heldout_eval
+from rlvr_train.importance_sampling import compute_is_metrics, extract_training_logprobs
+from rlvr_train.kl import apply_k1_kl_penalty, compute_kl_metrics, compute_ref_logprobs
+from rlvr_train.telemetry import FlightInstruments, compute_rollout_metrics
+
+DEFAULT_MODEL = "Qwen/Qwen3-8B"
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    run_name: str
+    output_dir: Path = Path("experiments")
+    base_model: str = DEFAULT_MODEL
+    seed: int = 20261120
+
+    # LoRA Without Regret defaults: all linear layers (MLP + attn + unembed) & ~10x FullFT LR.
+    lora_rank: int = 32
+    train_mlp: bool = True
+    train_attn: bool = True
+    train_unembed: bool = True
+    learning_rate: float = 1e-4
+    beta1: float = 0.9
+    beta2: float = 0.95
+    grad_clip_norm: float = 1.0
+
+    # Rollout & batch settings
+    num_steps: int = 100
+    batch_size: int = 16
+    group_size: int = 16
+    max_tokens: int = 1536
+    temperature: float = 0.8
+    top_p: float = 0.95
+    top_k: int = 20
+
+    # RL objective & ablation knobs
+    loss_fn: str = "ppo"
+    clip_low: float = 0.2
+    clip_high: float = 0.2
+    normalize_by_std: bool = True
+    drop_zero_variance_groups: bool = True
+    kl_beta: float = 0.0
+    staleness_lag: int = 0
+
+    # Async eval, checkpoints & budget guardrails
+    eval_every: int = 25
+    eval_samples: int = 16
+    eval_seed: int = 20261220
+    checkpoint_every: int = 25
+    max_dollars: float = 80.0
+
+    # Concurrency & logging
+    sample_concurrency: int = 16
+    ref_concurrency: int = 32
+    judge_workers: int = 8
+    wandb_project: str = "rlvr-single-turn-lab"
+    wandb_enabled: bool = True
+
+
+class PromptCycle:
+    """Deterministic seeded prompt stream that reshuffles cleanly across epochs."""
+
+    def __init__(self, rows: Sequence[Mapping[str, Any]], seed: int) -> None:
+        if not rows:
+            raise ValueError("train_rows must be non-empty")
+        self._rows = list(rows)
+        self._rng = random.Random(seed)
+        self._order: list[int] = []
+        self._cursor = 0
+        self._refill()
+
+    def _refill(self) -> None:
+        self._order = list(range(len(self._rows)))
+        self._rng.shuffle(self._order)
+        self._cursor = 0
+
+    def next_batch(self, batch_size: int) -> list[Mapping[str, Any]]:
+        batch: list[Mapping[str, Any]] = []
+        while len(batch) < batch_size:
+            if self._cursor >= len(self._order):
+                self._refill()
+            batch.append(self._rows[self._order[self._cursor]])
+            self._cursor += 1
+        return batch
+
+
+def _encode_prompt(tokenizer: Any, row: Mapping[str, Any]) -> list[int]:
+    return tokenizer.apply_chat_template(
+        prompt_messages(row),
+        tokenize=True,
+        add_generation_prompt=True,
+        enable_thinking=False,
+        return_dict=False,
+    )
+
+
+def _loss_fn_config(config: TrainConfig) -> dict[str, float] | None:
+    if config.loss_fn in ("ppo", "cispo"):
+        return {
+            "clip_low_threshold": 1.0 - config.clip_low,
+            "clip_high_threshold": 1.0 + config.clip_high,
+        }
+    return None
+
+
+async def train_loop(
+    config: TrainConfig,
+    *,
+    service_client: Any | None = None,
+    train_rows: Sequence[Mapping[str, Any]] | None = None,
+    dev_rows: Sequence[Mapping[str, Any]] | None = None,
+    grader: Callable[..., list[Grade]] = grade_batch,
+    pricing: Pricing = Pricing(),
+) -> Path:
+    """Run the async RLVR loop and return the run directory containing config, metrics, and samples."""
+    if config.staleness_lag < 0:
+        raise ValueError("staleness_lag must be non-negative")
+
+    run_dir = config.output_dir / config.run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "config.json").write_text(
+        json.dumps(asdict(config), indent=2, default=str) + "\n",
+        encoding="utf-8",
+    )
+
+    wandb_run = None
+    if config.wandb_enabled:
+        import wandb
+
+        wandb_run = wandb.init(
+            project=config.wandb_project,
+            name=config.run_name,
+            config=asdict(config),
+            dir=str(run_dir),
+        )
+
+    instruments = FlightInstruments(run_dir, wandb_run=wandb_run)
+    budget = BudgetTracker(max_dollars=config.max_dollars, pricing=pricing)
+
+    train_data = list(train_rows) if train_rows is not None else load_rows("train")
+    eval_data = list(dev_rows) if dev_rows is not None else load_rows("dev")
+    prompt_cycle = PromptCycle(train_data, seed=config.seed)
+
+    service = service_client or tinker.ServiceClient(display_name=config.run_name)
+    training_client = await service.create_lora_training_client(
+        base_model=config.base_model,
+        rank=config.lora_rank,
+        seed=config.seed,
+        train_mlp=config.train_mlp,
+        train_attn=config.train_attn,
+        train_unembed=config.train_unembed,
+    )
+    ref_sampling_client = await service.create_sampling_client(base_model=config.base_model)
+    tokenizer = training_client.get_tokenizer()
+
+    # Ring buffer of frozen SamplingClient snapshots for lag = 0, 1, 2, 4, 8 experiments.
+    snapshot_queue: deque[tuple[int, Any]] = deque()
+    pending_evals: list[asyncio.Task[EvalResult]] = []
+
+    def launch_eval_if_due(step: int, frozen_client: Any) -> None:
+        if config.eval_every <= 0 or not eval_data:
+            return
+        if step % config.eval_every != 0 and step != config.num_steps:
+            return
+
+        async def _run_and_log() -> EvalResult:
+            result = await run_heldout_eval(
+                frozen_client,
+                tokenizer,
+                eval_data,
+                step=step,
+                num_samples=config.eval_samples,
+                max_tokens=config.max_tokens,
+                temperature=config.temperature,
+                top_p=config.top_p,
+                top_k=config.top_k,
+                seed=config.eval_seed,
+                concurrency=config.sample_concurrency,
+                judge_workers=config.judge_workers,
+                grader=grader,
+            )
+            budget.record_eval(
+                prompt_tokens=result.prompt_tokens,
+                completion_tokens=result.completion_tokens,
+            )
+            instruments.log_metrics(step, result.metrics)
+            instruments.log_eval_samples(step, result.sample_rows)
+            p1 = result.metrics["eval/pass@1"]
+            pk_key = f"eval/pass@{config.eval_samples}"
+            pk_str = f" pass@{config.eval_samples}={result.metrics[pk_key]:.3f}" if pk_key in result.metrics else ""
+            print(f"[eval step={step}] pass@1={p1:.3f}{pk_str}", flush=True)
+            return result
+
+        pending_evals.append(asyncio.create_task(_run_and_log()))
+
+    sample_sem = asyncio.Semaphore(config.sample_concurrency)
+    adam_params = tinker.AdamParams(
+        learning_rate=config.learning_rate,
+        beta1=config.beta1,
+        beta2=config.beta2,
+        grad_clip_norm=config.grad_clip_norm,
+    )
+    loss_cfg = _loss_fn_config(config)
+
+    try:
+        for step in range(config.num_steps):
+            t0 = time.monotonic()
+            budget.check_budget()
+            budget.begin_step()
+
+            fresh_client = await training_client.save_weights_and_get_sampling_client(
+                name=f"{config.run_name}-step-{step:05d}"
+            )
+            snapshot_queue.append((step, fresh_client))
+            while len(snapshot_queue) > config.staleness_lag + 1:
+                snapshot_queue.popleft()
+            sampler_step, sampling_client = snapshot_queue[0]
+
+            if step == 0:
+                launch_eval_if_due(0, fresh_client)
+
+            batch_rows = prompt_cycle.next_batch(config.batch_size)
+            sampling_params = tinker.SamplingParams(
+                temperature=config.temperature,
+                top_p=config.top_p,
+                top_k=config.top_k,
+                max_tokens=config.max_tokens,
+                seed=config.seed + step,
+            )
+
+            async def sample_group(row: Mapping[str, Any]) -> tuple[list[int], Any]:
+                prompt_tokens = _encode_prompt(tokenizer, row)
+                async with sample_sem:
+                    response = await sampling_client.sample(
+                        prompt=tinker.ModelInput.from_ints(prompt_tokens),
+                        num_samples=config.group_size,
+                        sampling_params=sampling_params,
+                    )
+                return prompt_tokens, response
+
+            sampled_groups = await asyncio.gather(*(sample_group(row) for row in batch_rows))
+
+            completions: list[dict[str, Any]] = []
+            completion_lengths: list[int] = []
+            stop_reasons: list[str] = []
+            all_sampling_lps: list[list[float]] = []
+
+            for row, (prompt_tokens, response) in zip(batch_rows, sampled_groups, strict=True):
+                group_comp_tokens = 0
+                for idx, seq in enumerate(response.sequences):
+                    toks = list(seq.tokens)
+                    lps = [float(lp) for lp in seq.logprobs]
+                    group_comp_tokens += len(toks)
+                    completion_lengths.append(len(toks))
+                    stop_reasons.append(seq.stop_reason)
+                    all_sampling_lps.append(lps)
+                    completions.append(
+                        {
+                            "id": row["id"],
+                            "sample": idx,
+                            "text": tokenizer.decode(toks, skip_special_tokens=True),
+                            "finish": seq.stop_reason,
+                            "tokens": len(toks),
+                        }
+                    )
+                budget.record_rollout(
+                    prompt_tokens=len(prompt_tokens),
+                    completion_tokens=group_comp_tokens,
+                )
+
+            tasks = {row["id"]: row for row in batch_rows}
+            grades = await asyncio.to_thread(
+                grader, tasks, completions, judge="reward", workers=config.judge_workers
+            )
+
+            reward_groups: list[list[float]] = []
+            offset = 0
+            for _ in batch_rows:
+                group_grades = grades[offset : offset + config.group_size]
+                reward_groups.append([float(g.reward) for g in group_grades])
+                offset += config.group_size
+
+            adv_batch = compute_batch_advantages(
+                reward_groups,
+                normalize_by_std=config.normalize_by_std,
+            )
+
+            datums: list[tinker.Datum] = []
+            for group_idx, ((prompt_tokens, response), group_advs, informative) in enumerate(
+                zip(sampled_groups, adv_batch.advantages, adv_batch.informative_mask, strict=True)
+            ):
+                if config.drop_zero_variance_groups and config.kl_beta == 0.0 and not informative:
+                    continue
+                for seq, adv in zip(response.sequences, group_advs, strict=True):
+                    toks = list(seq.tokens)
+                    if not toks:
+                        continue
+                    lps = [float(lp) for lp in seq.logprobs]
+                    datums.append(build_rl_datum(prompt_tokens, toks, lps, adv))
+
+            step_metrics: dict[str, float | int] = {
+                **adv_batch.metrics,
+                **compute_rollout_metrics(completion_lengths, stop_reasons, all_sampling_lps),
+                "train/staleness_steps": step - sampler_step,
+                "train/num_datums": len(datums),
+            }
+
+            if datums:
+                ref_lps = await compute_ref_logprobs(
+                    ref_sampling_client, datums, concurrency=config.ref_concurrency
+                )
+                ref_token_total = sum(d.model_input.length + 1 for d in datums)
+                budget.record_ref(total_tokens=ref_token_total)
+
+                sampling_lps_aligned = [d.loss_fn_inputs["logprobs"].tolist() for d in datums]
+                step_metrics.update(compute_kl_metrics(datums, sampling_lps_aligned, ref_lps))
+
+                train_datums = (
+                    apply_k1_kl_penalty(datums, sampling_lps_aligned, ref_lps, config.kl_beta)
+                    if config.kl_beta > 0.0
+                    else datums
+                )
+
+                fwd_bwd_result = await training_client.forward_backward(
+                    [strip_mask(d) for d in train_datums],
+                    loss_fn=config.loss_fn,
+                    loss_fn_config=loss_cfg,
+                )
+                await training_client.optim_step(adam_params=adam_params)
+
+                budget.record_train(total_tokens=sum(d.model_input.length for d in train_datums))
+                training_lps = extract_training_logprobs(fwd_bwd_result)
+                step_metrics.update(
+                    compute_is_metrics(
+                        train_datums,
+                        training_lps,
+                        clip_low=config.clip_low,
+                        clip_high=config.clip_high,
+                    )
+                )
+
+            step_metrics["time/step_sec"] = time.monotonic() - t0
+            step_metrics.update(budget.metrics())
+            instruments.log_metrics(step, step_metrics)
+
+            print(
+                f"[step {step + 1}/{config.num_steps}] "
+                f"reward={step_metrics['reward/mean']:.3f} "
+                f"ent={step_metrics['policy/entropy_proxy']:.3f} "
+                f"len_p95={step_metrics['length/p95']:.0f} "
+                f"k1={step_metrics.get('kl/k1_mean', 0.0):.4f} "
+                f"k3={step_metrics.get('kl/k3_mean', 0.0):.4f} "
+                f"is_max={step_metrics.get('is_ratio/max', 1.0):.2f} "
+                f"| {budget.format_status(step, config.num_steps)}",
+                flush=True,
+            )
+
+            next_step = step + 1
+            if config.checkpoint_every > 0 and next_step % config.checkpoint_every == 0:
+                await training_client.save_state(name=f"{config.run_name}-ckpt-{next_step:05d}")
+
+            if config.eval_every > 0 and (
+                next_step % config.eval_every == 0 or next_step == config.num_steps
+            ):
+                eval_snapshot = await training_client.save_weights_and_get_sampling_client(
+                    name=f"{config.run_name}-eval-{next_step:05d}"
+                )
+                launch_eval_if_due(next_step, eval_snapshot)
+
+        if pending_evals:
+            await asyncio.gather(*pending_evals)
+    finally:
+        for task in pending_evals:
+            if not task.done():
+                task.cancel()
+        if wandb_run is not None:
+            wandb_run.finish()
+
+    return run_dir
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-name", required=True)
+    parser.add_argument("--output-dir", type=Path, default=Path("experiments"))
+    parser.add_argument("--base-model", default=DEFAULT_MODEL)
+    parser.add_argument("--seed", type=int, default=20261120)
+    parser.add_argument("--lora-rank", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--num-steps", type=int, default=100)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--group-size", type=int, default=16)
+    parser.add_argument("--max-tokens", type=int, default=1536)
+    parser.add_argument("--loss-fn", default="ppo")
+    parser.add_argument("--clip-low", type=float, default=0.2)
+    parser.add_argument("--clip-high", type=float, default=0.2)
+    parser.add_argument("--no-std-norm", action="store_true")
+    parser.add_argument("--keep-zero-var-groups", action="store_true")
+    parser.add_argument("--kl-beta", type=float, default=0.0)
+    parser.add_argument("--staleness-lag", type=int, default=0)
+    parser.add_argument("--eval-every", type=int, default=25)
+    parser.add_argument("--checkpoint-every", type=int, default=25)
+    parser.add_argument("--max-dollars", type=float, default=80.0)
+    parser.add_argument("--no-wandb", action="store_true")
+    return parser
+
+
+def main() -> None:
+    args = _build_parser().parse_args()
+    config = TrainConfig(
+        run_name=args.run_name,
+        output_dir=args.output_dir,
+        base_model=args.base_model,
+        seed=args.seed,
+        lora_rank=args.lora_rank,
+        learning_rate=args.lr,
+        num_steps=args.num_steps,
+        batch_size=args.batch_size,
+        group_size=args.group_size,
+        max_tokens=args.max_tokens,
+        loss_fn=args.loss_fn,
+        clip_low=args.clip_low,
+        clip_high=args.clip_high,
+        normalize_by_std=not args.no_std_norm,
+        drop_zero_variance_groups=not args.keep_zero_var_groups,
+        kl_beta=args.kl_beta,
+        staleness_lag=args.staleness_lag,
+        eval_every=args.eval_every,
+        checkpoint_every=args.checkpoint_every,
+        max_dollars=args.max_dollars,
+        wandb_enabled=not args.no_wandb,
+    )
+    asyncio.run(train_loop(config))
+
+
+if __name__ == "__main__":
+    main()
