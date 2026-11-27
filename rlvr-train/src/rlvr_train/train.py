@@ -234,12 +234,14 @@ async def train_loop(
                 launch_eval_if_due(0, fresh_client)
 
             batch_rows = prompt_cycle.next_batch(config.batch_size)
+            # Omit `seed` when group_size > 1: Tinker reuses the same seed across all
+            # sequences in a single `sample(num_samples=G)` call, collapsing group diversity.
             sampling_params = tinker.SamplingParams(
                 temperature=config.temperature,
                 top_p=config.top_p,
                 top_k=config.top_k,
                 max_tokens=config.max_tokens,
-                seed=config.seed + step,
+                seed=(config.seed + step) if config.group_size == 1 else None,
             )
 
             async def sample_group(row: Mapping[str, Any]) -> tuple[list[int], Any]:
@@ -263,13 +265,17 @@ async def train_loop(
             completion_lengths: list[int] = []
             stop_reasons: list[str] = []
             all_sampling_lps: list[list[float]] = []
+            group_unique_fracs: list[float] = []
 
             for row, (prompt_tokens, response) in zip(batch_rows, sampled_groups, strict=True):
                 group_comp_tokens = 0
+                group_texts: list[str] = []
                 for idx, seq in enumerate(response.sequences):
                     toks = list(seq.tokens)
                     lps = [float(lp) for lp in seq.logprobs]
+                    text = tokenizer.decode(toks, skip_special_tokens=True)
                     group_comp_tokens += len(toks)
+                    group_texts.append(text)
                     completion_lengths.append(len(toks))
                     stop_reasons.append(seq.stop_reason)
                     all_sampling_lps.append(lps)
@@ -277,11 +283,13 @@ async def train_loop(
                         {
                             "id": row["id"],
                             "sample": idx,
-                            "text": tokenizer.decode(toks, skip_special_tokens=True),
+                            "text": text,
                             "finish": seq.stop_reason,
                             "tokens": len(toks),
                         }
                     )
+                if group_texts:
+                    group_unique_fracs.append(len(set(group_texts)) / len(group_texts))
                 budget.record_rollout(
                     prompt_tokens=len(prompt_tokens),
                     completion_tokens=group_comp_tokens,
@@ -320,6 +328,9 @@ async def train_loop(
             step_metrics: dict[str, float | int] = {
                 **adv_batch.metrics,
                 **compute_rollout_metrics(completion_lengths, stop_reasons, all_sampling_lps),
+                "rollout/unique_frac": (
+                    sum(group_unique_fracs) / len(group_unique_fracs) if group_unique_fracs else 0.0
+                ),
                 "train/staleness_steps": step - sampler_step,
                 "train/num_datums": len(datums),
             }
@@ -365,6 +376,8 @@ async def train_loop(
             print(
                 f"[step {step + 1}/{config.num_steps}] "
                 f"reward={step_metrics['reward/mean']:.3f} "
+                f"inf={step_metrics['batch/frac_informative_groups']:.2f} "
+                f"uniq={step_metrics['rollout/unique_frac']:.2f} "
                 f"ent={step_metrics['policy/entropy_proxy']:.3f} "
                 f"len_p95={step_metrics['length/p95']:.0f} "
                 f"k1={step_metrics.get('kl/k1_mean', 0.0):.4f} "

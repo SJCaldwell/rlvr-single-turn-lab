@@ -19,6 +19,8 @@ class _FakeTokenizer:
 
 class _FakeSamplingClient:
     async def sample(self, prompt, num_samples, sampling_params):
+        if num_samples > 1:
+            assert sampling_params.seed is None
         seqs = [
             SimpleNamespace(tokens=[10] * (i + 1), stop_reason="length" if i == num_samples - 1 else "stop")
             for i in range(num_samples)

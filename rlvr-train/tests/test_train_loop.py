@@ -43,6 +43,8 @@ class _FakeSamplingClient:
         self.eval_versions_seen: list[int] = []
 
     async def sample(self, prompt, num_samples, sampling_params):
+        if num_samples > 1:
+            assert sampling_params.seed is None
         seqs = [
             SimpleNamespace(
                 tokens=[10 + i, 20 + self.version],
@@ -182,6 +184,7 @@ def test_train_loop_logs_all_flight_instruments_and_respects_staleness(tmp_path)
         "is_ratio/p99",
         "is_ratio/max",
         "is_ratio/clip_frac",
+        "rollout/unique_frac",
         "cost/cumulative_usd",
     }
     for rec in train_records:

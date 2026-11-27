@@ -74,12 +74,14 @@ async def run_heldout_eval(
     if num_samples < 1:
         raise ValueError("num_samples must be at least 1")
 
+    # Do not pass `seed` to Tinker SamplingParams when num_samples > 1:
+    # Tinker reuses the same seed for every sequence in the batch, producing identical copies.
     settings = tinker.SamplingParams(
         temperature=temperature,
         top_p=top_p,
         top_k=top_k,
         max_tokens=max_tokens,
-        seed=seed,
+        seed=seed if num_samples == 1 else None,
     )
     semaphore = asyncio.Semaphore(concurrency)
 
