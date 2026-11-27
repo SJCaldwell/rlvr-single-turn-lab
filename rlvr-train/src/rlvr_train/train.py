@@ -13,7 +13,7 @@ from typing import Any
 
 import tinker
 
-from rlvr_eval.data import load_rows, prompt_messages
+from rlvr_eval.data import load_rows
 from rlvr_eval.grading import Grade, grade_batch
 from rlvr_train.advantages import compute_batch_advantages
 from rlvr_train.budget import BudgetTracker, Pricing
@@ -21,6 +21,7 @@ from rlvr_train.datum import build_rl_datum, strip_mask
 from rlvr_train.eval_hook import EvalResult, run_heldout_eval
 from rlvr_train.importance_sampling import compute_is_metrics, extract_training_logprobs
 from rlvr_train.kl import apply_k1_kl_penalty, compute_kl_metrics, compute_ref_logprobs
+from rlvr_train.prompts import PLAN_SUFFIX, render_prompt_tokens
 from rlvr_train.telemetry import FlightInstruments, compute_rollout_metrics
 
 DEFAULT_MODEL = "Qwen/Qwen3-8B"
@@ -51,6 +52,8 @@ class TrainConfig:
     temperature: float = 0.8
     top_p: float = 0.95
     top_k: int = 20
+    prompt_suffix: str = PLAN_SUFFIX
+    enable_thinking: bool = False
 
     # RL objective & ablation knobs
     loss_fn: str = "ppo"
@@ -101,16 +104,6 @@ class PromptCycle:
             batch.append(self._rows[self._order[self._cursor]])
             self._cursor += 1
         return batch
-
-
-def _encode_prompt(tokenizer: Any, row: Mapping[str, Any]) -> list[int]:
-    return tokenizer.apply_chat_template(
-        prompt_messages(row),
-        tokenize=True,
-        add_generation_prompt=True,
-        enable_thinking=False,
-        return_dict=False,
-    )
 
 
 def _loss_fn_config(config: TrainConfig) -> dict[str, float] | None:
@@ -196,6 +189,8 @@ async def train_loop(
                 seed=config.eval_seed,
                 concurrency=config.sample_concurrency,
                 judge_workers=config.judge_workers,
+                prompt_suffix=config.prompt_suffix,
+                enable_thinking=config.enable_thinking,
                 grader=grader,
             )
             budget.record_eval(
@@ -248,7 +243,12 @@ async def train_loop(
             )
 
             async def sample_group(row: Mapping[str, Any]) -> tuple[list[int], Any]:
-                prompt_tokens = _encode_prompt(tokenizer, row)
+                prompt_tokens = render_prompt_tokens(
+                    tokenizer,
+                    row,
+                    prompt_suffix=config.prompt_suffix,
+                    enable_thinking=config.enable_thinking,
+                )
                 async with sample_sem:
                     response = await sampling_client.sample(
                         prompt=tinker.ModelInput.from_ints(prompt_tokens),

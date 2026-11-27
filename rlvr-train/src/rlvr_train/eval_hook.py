@@ -7,9 +7,9 @@ from typing import Any
 
 import tinker
 
-from rlvr_eval.data import prompt_messages
 from rlvr_eval.grading import Grade, grade_batch
 from rlvr_eval.metrics import summarize
+from rlvr_train.prompts import PLAN_SUFFIX, render_prompt_tokens
 from rlvr_train.telemetry import _quantile
 
 
@@ -64,6 +64,8 @@ async def run_heldout_eval(
     concurrency: int = 16,
     judge_workers: int = 8,
     num_samples_to_dump: int = 10,
+    prompt_suffix: str = PLAN_SUFFIX,
+    enable_thinking: bool = False,
     grader: Callable[..., list[Grade]] = grade_batch,
 ) -> EvalResult:
     """Sample `num_samples` completions per held-out prompt, grade in a thread, and summarize."""
@@ -84,12 +86,11 @@ async def run_heldout_eval(
     prompt_token_counts: list[int] = []
 
     async def sample_one(row: Mapping[str, Any]) -> list[dict[str, Any]]:
-        prompt_tokens = tokenizer.apply_chat_template(
-            prompt_messages(row),
-            tokenize=True,
-            add_generation_prompt=True,
-            enable_thinking=False,
-            return_dict=False,
+        prompt_tokens = render_prompt_tokens(
+            tokenizer,
+            row,
+            prompt_suffix=prompt_suffix,
+            enable_thinking=enable_thinking,
         )
         prompt_token_counts.append(len(prompt_tokens))
         async with semaphore:

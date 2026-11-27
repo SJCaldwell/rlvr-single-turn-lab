@@ -3,6 +3,7 @@
 import pytest
 
 from rlvr_train.datum import build_rl_datum, completion_slice
+from rlvr_train.prompts import PLAN_SUFFIX, render_prompt_tokens
 
 
 def test_eos_terminated_rollout_alignment():
@@ -77,3 +78,22 @@ def test_datum_validation_errors():
         build_rl_datum([10, 11], [20, 21], [-0.1], 1.0)
     with pytest.raises(ValueError):
         completion_slice(0)
+
+
+def test_render_prompt_tokens_appends_plan_suffix_without_mutating_row():
+    captured = {}
+
+    class _FakeTok:
+        def apply_chat_template(self, messages, **kwargs):
+            captured["messages"] = messages
+            captured["kwargs"] = kwargs
+            return [1, 2, 3]
+
+    row = {"id": "t1", "messages": [{"role": "user", "content": "Solve X."}]}
+    tokens = render_prompt_tokens(_FakeTok(), row)
+
+    assert tokens == [1, 2, 3]
+    assert row["messages"][0]["content"] == "Solve X."
+    assert captured["messages"][0]["content"] == "Solve X." + PLAN_SUFFIX
+    assert captured["kwargs"]["enable_thinking"] is False
+    assert captured["kwargs"]["add_generation_prompt"] is True
