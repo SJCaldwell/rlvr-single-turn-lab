@@ -45,14 +45,14 @@ class TrainConfig:
     adam_eps: float = 1e-8
     grad_clip_norm: float = 1.0
 
-    # Rollout & batch settings
+    # Rollout & batch settings (strictly on-policy T=1.0, top_p=1.0, top_k=-1 for training)
     num_steps: int = 100
     batch_size: int = 16
     group_size: int = 16
     max_tokens: int = 2048
-    temperature: float = 0.8
-    top_p: float = 0.95
-    top_k: int = 20
+    temperature: float = 1.0
+    top_p: float = 1.0
+    top_k: int = -1
     prompt_suffix: str = PLAN_SUFFIX
     enable_thinking: bool = False
 
@@ -66,9 +66,12 @@ class TrainConfig:
     kl_beta: float = 0.0
     staleness_lag: int = 0
 
-    # Async eval, checkpoints & budget guardrails
+    # Async eval (pinned to Week 1 frozen baseline sampling settings), checkpoints & budget guardrails
     eval_every: int = 25
     eval_samples: int = 16
+    eval_temperature: float = 0.8
+    eval_top_p: float = 0.95
+    eval_top_k: int = 20
     eval_seed: int = 20261220
     checkpoint_every: int = 25
     max_dollars: float = 80.0
@@ -185,9 +188,9 @@ async def train_loop(
                 step=step,
                 num_samples=config.eval_samples,
                 max_tokens=config.max_tokens,
-                temperature=config.temperature,
-                top_p=config.top_p,
-                top_k=config.top_k,
+                temperature=config.eval_temperature,
+                top_p=config.eval_top_p,
+                top_k=config.eval_top_k,
                 seed=config.eval_seed,
                 concurrency=config.sample_concurrency,
                 judge_workers=config.judge_workers,
@@ -448,6 +451,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--group-size", type=int, default=16)
     parser.add_argument("--max-tokens", type=int, default=2048)
+    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--top-k", type=int, default=-1)
     parser.add_argument("--loss-fn", default="ppo")
     parser.add_argument("--clip-low", type=float, default=0.2)
     parser.add_argument("--clip-high", type=float, default=0.2)
@@ -476,6 +482,9 @@ def main() -> None:
         batch_size=args.batch_size,
         group_size=args.group_size,
         max_tokens=args.max_tokens,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
         loss_fn=args.loss_fn,
         clip_low=args.clip_low,
         clip_high=args.clip_high,

@@ -40,11 +40,12 @@ class _FakeTokenizer:
 class _FakeSamplingClient:
     def __init__(self, version: int):
         self.version = version
-        self.eval_versions_seen: list[int] = []
+        self.seen_params: list[tinker.SamplingParams] = []
 
     async def sample(self, prompt, num_samples, sampling_params):
         if num_samples > 1:
             assert sampling_params.seed is None
+        self.seen_params.append(sampling_params)
         seqs = [
             SimpleNamespace(
                 tokens=[10 + i, 20 + self.version],
@@ -195,3 +196,8 @@ def test_train_loop_logs_all_flight_instruments_and_respects_staleness(tmp_path)
     assert (run_dir / "eval_samples_step_00000.jsonl").exists()
     assert (run_dir / "eval_samples_step_00002.jsonl").exists()
     assert (run_dir / "eval_samples_step_00003.jsonl").exists()
+
+    # Verify training uses on-policy (T=1.0, top_p=1.0, top_k=-1) while eval keeps baseline (0.8, 0.95, 20).
+    all_params = [p for snap in training_client.snapshots for p in snap.seen_params]
+    assert any(p.temperature == 1.0 and p.top_p == 1.0 and p.top_k == -1 for p in all_params)
+    assert any(p.temperature == 0.8 and p.top_p == 0.95 and p.top_k == 20 for p in all_params)
