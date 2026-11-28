@@ -15,7 +15,7 @@ import tinker
 
 from rlvr_eval.data import load_rows
 from rlvr_eval.grading import Grade, grade_batch
-from rlvr_train.advantages import compute_batch_advantages
+from rlvr_train.advantages import LengthNorm, compute_batch_advantages, scale_advantages_for_length
 from rlvr_train.budget import BudgetTracker, Pricing
 from rlvr_train.datum import build_rl_datum, strip_mask
 from rlvr_train.eval_hook import EvalResult, run_heldout_eval
@@ -61,6 +61,7 @@ class TrainConfig:
     clip_low: float = 0.2
     clip_high: float = 0.2
     normalize_by_std: bool = True
+    length_norm: LengthNorm = "token"
     drop_zero_variance_groups: bool = True
     kl_beta: float = 0.0
     staleness_lag: int = 0
@@ -314,9 +315,9 @@ async def train_loop(
                 normalize_by_std=config.normalize_by_std,
             )
 
-            datums: list[tinker.Datum] = []
-            for group_idx, ((prompt_tokens, response), group_advs, informative) in enumerate(
-                zip(sampled_groups, adv_batch.advantages, adv_batch.informative_mask, strict=True)
+            selected_items: list[tuple[list[int], list[int], list[float], float]] = []
+            for (prompt_tokens, response), group_advs, informative in zip(
+                sampled_groups, adv_batch.advantages, adv_batch.informative_mask, strict=True
             ):
                 if config.drop_zero_variance_groups and config.kl_beta == 0.0 and not informative:
                     continue
@@ -325,7 +326,28 @@ async def train_loop(
                     if not toks:
                         continue
                     lps = [float(lp) for lp in seq.logprobs]
-                    datums.append(build_rl_datum(prompt_tokens, toks, lps, adv))
+                    selected_items.append((prompt_tokens, toks, lps, adv))
+
+            scaled_advs = scale_advantages_for_length(
+                [item[3] for item in selected_items],
+                [len(item[1]) for item in selected_items],
+                mode=config.length_norm,
+                max_tokens=config.max_tokens,
+            )
+            datums = [
+                build_rl_datum(prompt_tokens, toks, lps, scaled_adv)
+                for (prompt_tokens, toks, lps, _), scaled_adv in zip(
+                    selected_items, scaled_advs, strict=True
+                )
+            ]
+
+            total_selected_tokens = sum(len(item[1]) for item in selected_items)
+            net_token_adv = (
+                sum(scaled_adv * len(item[1]) for item, scaled_adv in zip(selected_items, scaled_advs, strict=True))
+                / total_selected_tokens
+                if total_selected_tokens
+                else 0.0
+            )
 
             step_metrics: dict[str, float | int] = {
                 **adv_batch.metrics,
@@ -333,6 +355,7 @@ async def train_loop(
                 "rollout/unique_frac": (
                     sum(group_unique_fracs) / len(group_unique_fracs) if group_unique_fracs else 0.0
                 ),
+                "advantage/net_token_weight": net_token_adv,
                 "train/staleness_steps": step - sampler_step,
                 "train/num_datums": len(datums),
             }
@@ -429,6 +452,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--clip-low", type=float, default=0.2)
     parser.add_argument("--clip-high", type=float, default=0.2)
     parser.add_argument("--no-std-norm", action="store_true")
+    parser.add_argument("--length-norm", choices=("token", "sequence", "constant"), default="token")
     parser.add_argument("--keep-zero-var-groups", action="store_true")
     parser.add_argument("--kl-beta", type=float, default=0.0)
     parser.add_argument("--staleness-lag", type=int, default=0)
@@ -456,6 +480,7 @@ def main() -> None:
         clip_low=args.clip_low,
         clip_high=args.clip_high,
         normalize_by_std=not args.no_std_norm,
+        length_norm=args.length_norm,
         drop_zero_variance_groups=not args.keep_zero_var_groups,
         kl_beta=args.kl_beta,
         staleness_lag=args.staleness_lag,

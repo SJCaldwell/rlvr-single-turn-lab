@@ -4,7 +4,11 @@ from math import sqrt
 
 import pytest
 
-from rlvr_train.advantages import compute_batch_advantages, compute_group_advantages
+from rlvr_train.advantages import (
+    compute_batch_advantages,
+    compute_group_advantages,
+    scale_advantages_for_length,
+)
 
 
 def test_balanced_group_advantages():
@@ -66,3 +70,26 @@ def test_validation_errors():
         compute_group_advantages([0.0, 1.0], eps=-1.0)
     with pytest.raises(ValueError):
         compute_batch_advantages([])
+
+
+def test_scale_advantages_for_length_modes():
+    advs = [0.5, -0.5]
+    lengths = [500, 1500]  # mean_len = 1000
+
+    # Token mode (DAPO): raw advantages unchanged; long failure carries 3x total token mass.
+    tok = scale_advantages_for_length(advs, lengths, mode="token")
+    assert tok == pytest.approx([0.5, -0.5])
+
+    # Sequence mode (Vanilla GRPO 1/L_i): short win gets 3x per-token weight of long failure,
+    # so net token-weighted sum across the two sequences is exactly zero.
+    seq = scale_advantages_for_length(advs, lengths, mode="sequence")
+    assert seq[0] == pytest.approx(1.0)
+    assert seq[1] == pytest.approx(-1.0 / 3.0)
+    assert seq[0] * 500 + seq[1] * 1500 == pytest.approx(0.0)
+
+    # Constant mode (Dr. GRPO 1/max_tokens): scales uniformly by mean_len / max_tokens.
+    const = scale_advantages_for_length(advs, lengths, mode="constant", max_tokens=2000)
+    assert const == pytest.approx([0.25, -0.25])
+
+    with pytest.raises(ValueError):
+        scale_advantages_for_length(advs, lengths, mode="constant", max_tokens=None)

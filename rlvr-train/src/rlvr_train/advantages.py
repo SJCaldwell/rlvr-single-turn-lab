@@ -3,6 +3,9 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import sqrt
+from typing import Literal
+
+LengthNorm = Literal["token", "sequence", "constant"]
 
 
 @dataclass(frozen=True)
@@ -87,3 +90,38 @@ def compute_batch_advantages(
         informative_mask=informative_mask,
         metrics=metrics,
     )
+
+
+def scale_advantages_for_length(
+    advantages: Sequence[float],
+    lengths: Sequence[int],
+    *,
+    mode: LengthNorm = "token",
+    max_tokens: int | None = None,
+) -> list[float]:
+    """Rescale per-completion advantages to implement token, sequence (GRPO), or constant (Dr. GRPO) length norm.
+
+    - `"token"` (DAPO token-level): weight every token equally (`adv * 1.0`).
+    - `"sequence"` (Vanilla GRPO `1 / L_i`): weight every sequence equally (`adv * (mean_len / L_i)`),
+      keeping average scale O(1) so Adam eps and grad_clip_norm remain comparable.
+    - `"constant"` (Dr. GRPO `1 / C`): normalize by fixed `max_tokens` instead of batch token count
+      (`adv * (mean_len / max_tokens)`), keeping per-token weight independent of batch length.
+    """
+    if len(advantages) != len(lengths):
+        raise ValueError("advantages and lengths must have identical lengths")
+    if not advantages:
+        return []
+    if any(length <= 0 for length in lengths):
+        raise ValueError("all completion lengths must be positive")
+
+    mean_len = sum(lengths) / len(lengths)
+    if mode == "token":
+        return [float(a) for a in advantages]
+    if mode == "sequence":
+        return [float(a) * (mean_len / length) for a, length in zip(advantages, lengths, strict=True)]
+    if mode == "constant":
+        if max_tokens is None or max_tokens <= 0:
+            raise ValueError("max_tokens must be positive for constant (Dr. GRPO) length normalization")
+        scale = mean_len / max_tokens
+        return [float(a) * scale for a in advantages]
+    raise ValueError(f"Unknown length_norm mode: {mode!r}")
