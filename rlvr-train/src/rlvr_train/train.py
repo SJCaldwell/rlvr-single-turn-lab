@@ -63,8 +63,11 @@ class TrainConfig:
     normalize_by_std: bool = True
     length_norm: LengthNorm = "token"
     drop_zero_variance_groups: bool = True
+    dynamic_sampling: bool = False
+    max_prompts_per_step: int = 0  # 0 -> defaults to 3 * batch_size when dynamic_sampling=True
     kl_beta: float = 0.0
     staleness_lag: int = 0
+    num_substeps: int = 1
 
     # Async eval (pinned to Week 1 frozen baseline sampling settings), checkpoints & budget guardrails
     eval_every: int = 25
@@ -132,6 +135,8 @@ async def train_loop(
     """Run the async RLVR loop and return the run directory containing config, metrics, and samples."""
     if config.staleness_lag < 0:
         raise ValueError("staleness_lag must be non-negative")
+    if config.num_substeps < 1:
+        raise ValueError("num_substeps must be at least 1")
 
     run_dir = config.output_dir / config.run_name
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -174,7 +179,7 @@ async def train_loop(
     snapshot_queue: deque[tuple[int, Any]] = deque()
     pending_evals: list[asyncio.Task[EvalResult]] = []
 
-    def launch_eval_if_due(step: int, frozen_client: Any) -> None:
+    def launch_eval_if_due(step: int, frozen_client: Any, snapshot_cost_usd: float) -> None:
         if config.eval_every <= 0 or not eval_data:
             return
         if step % config.eval_every != 0 and step != config.num_steps:
@@ -202,7 +207,8 @@ async def train_loop(
                 prompt_tokens=result.prompt_tokens,
                 completion_tokens=result.completion_tokens,
             )
-            instruments.log_eval_metrics(step, result.metrics)
+            eval_metrics = {**result.metrics, "eval/cumulative_usd": snapshot_cost_usd}
+            instruments.log_eval_metrics(step, eval_metrics)
             instruments.log_eval_samples(step, result.sample_rows)
             p1 = result.metrics["eval/pass@1"]
             pk_key = f"eval/pass@{config.eval_samples}"
@@ -237,9 +243,8 @@ async def train_loop(
             sampler_step, sampling_client = snapshot_queue[0]
 
             if step == 0:
-                launch_eval_if_due(0, fresh_client)
+                launch_eval_if_due(0, fresh_client, budget.total_cost_usd)
 
-            batch_rows = prompt_cycle.next_batch(config.batch_size)
             # Omit `seed` when group_size > 1: Tinker reuses the same seed across all
             # sequences in a single `sample(num_samples=G)` call, collapsing group diversity.
             sampling_params = tinker.SamplingParams(
@@ -265,65 +270,120 @@ async def train_loop(
                     )
                 return prompt_tokens, response
 
-            sampled_groups = await asyncio.gather(*(sample_group(row) for row in batch_rows))
+            max_prompts = (
+                config.max_prompts_per_step
+                if config.max_prompts_per_step > 0
+                else (3 * config.batch_size if config.dynamic_sampling else config.batch_size)
+            )
+            if config.dynamic_sampling and max_prompts < config.batch_size:
+                raise ValueError("max_prompts_per_step must be >= batch_size when dynamic_sampling=True")
 
-            completions: list[dict[str, Any]] = []
+            # Pre-filter accumulators track EVERY drawn prompt so W&B never goes blind to collapse/saturation.
             completion_lengths: list[int] = []
             stop_reasons: list[str] = []
             all_sampling_lps: list[list[float]] = []
             group_unique_fracs: list[float] = []
+            all_reward_groups: list[list[float]] = []
 
-            for row, (prompt_tokens, response) in zip(batch_rows, sampled_groups, strict=True):
-                group_comp_tokens = 0
-                group_texts: list[str] = []
-                for idx, seq in enumerate(response.sequences):
-                    toks = list(seq.tokens)
-                    lps = [float(lp) for lp in seq.logprobs]
-                    text = tokenizer.decode(toks, skip_special_tokens=True)
-                    group_comp_tokens += len(toks)
-                    group_texts.append(text)
-                    completion_lengths.append(len(toks))
-                    stop_reasons.append(seq.stop_reason)
-                    all_sampling_lps.append(lps)
-                    completions.append(
-                        {
-                            "id": row["id"],
-                            "sample": idx,
-                            "text": text,
-                            "finish": seq.stop_reason,
-                            "tokens": len(toks),
-                        }
+            kept_groups: list[tuple[list[int], Any, list[float]]] = []
+            prompts_drawn = 0
+            all_zeros_discarded = 0
+            all_ones_discarded = 0
+
+            while True:
+                if config.dynamic_sampling:
+                    needed = config.batch_size - len(kept_groups)
+                    remaining_cap = max_prompts - prompts_drawn
+                    if needed <= 0 or remaining_cap <= 0:
+                        break
+                    budget.check_budget()
+                    chunk_size = min(needed, remaining_cap)
+                else:
+                    if prompts_drawn >= config.batch_size:
+                        break
+                    chunk_size = config.batch_size
+
+                chunk_rows = prompt_cycle.next_batch(chunk_size)
+                prompts_drawn += len(chunk_rows)
+                sampled_chunk = await asyncio.gather(*(sample_group(row) for row in chunk_rows))
+
+                chunk_completions: list[dict[str, Any]] = []
+                for row, (prompt_tokens, response) in zip(chunk_rows, sampled_chunk, strict=True):
+                    group_comp_tokens = 0
+                    group_texts: list[str] = []
+                    for idx, seq in enumerate(response.sequences):
+                        toks = list(seq.tokens)
+                        lps = [float(lp) for lp in seq.logprobs]
+                        text = tokenizer.decode(toks, skip_special_tokens=True)
+                        group_comp_tokens += len(toks)
+                        group_texts.append(text)
+                        completion_lengths.append(len(toks))
+                        stop_reasons.append(seq.stop_reason)
+                        all_sampling_lps.append(lps)
+                        chunk_completions.append(
+                            {
+                                "id": row["id"],
+                                "sample": idx,
+                                "text": text,
+                                "finish": seq.stop_reason,
+                                "tokens": len(toks),
+                            }
+                        )
+                    if group_texts:
+                        group_unique_fracs.append(len(set(group_texts)) / len(group_texts))
+                    budget.record_rollout(
+                        prompt_tokens=len(prompt_tokens),
+                        completion_tokens=group_comp_tokens,
                     )
-                if group_texts:
-                    group_unique_fracs.append(len(set(group_texts)) / len(group_texts))
-                budget.record_rollout(
-                    prompt_tokens=len(prompt_tokens),
-                    completion_tokens=group_comp_tokens,
+
+                tasks = {row["id"]: row for row in chunk_rows}
+                chunk_grades = await asyncio.to_thread(
+                    grader, tasks, chunk_completions, judge="reward", workers=config.judge_workers
                 )
 
-            tasks = {row["id"]: row for row in batch_rows}
-            grades = await asyncio.to_thread(
-                grader, tasks, completions, judge="reward", workers=config.judge_workers
-            )
+                offset = 0
+                for prompt_tokens, response in sampled_chunk:
+                    g_size = len(response.sequences)
+                    group_rewards = [float(g.reward) for g in chunk_grades[offset : offset + g_size]]
+                    offset += g_size
+                    all_reward_groups.append(group_rewards)
 
-            reward_groups: list[list[float]] = []
-            offset = 0
-            for _ in batch_rows:
-                group_grades = grades[offset : offset + config.group_size]
-                reward_groups.append([float(g.reward) for g in group_grades])
-                offset += config.group_size
+                    is_informative = any(r != group_rewards[0] for r in group_rewards) if group_rewards else False
+                    if config.dynamic_sampling:
+                        if is_informative and len(kept_groups) < config.batch_size:
+                            kept_groups.append((prompt_tokens, response, group_rewards))
+                        elif not is_informative:
+                            if all(r == 0.0 for r in group_rewards):
+                                all_zeros_discarded += 1
+                            elif all(r == 1.0 for r in group_rewards):
+                                all_ones_discarded += 1
+                    else:
+                        if is_informative or not (config.drop_zero_variance_groups and config.kl_beta == 0.0):
+                            kept_groups.append((prompt_tokens, response, group_rewards))
+                        else:
+                            if all(r == 0.0 for r in group_rewards):
+                                all_zeros_discarded += 1
+                            elif all(r == 1.0 for r in group_rewards):
+                                all_ones_discarded += 1
 
+            # Pre-filter batch metrics reflect ALL drawn prompts (true informative/all0/all1 rates).
             adv_batch = compute_batch_advantages(
-                reward_groups,
+                all_reward_groups,
                 normalize_by_std=config.normalize_by_std,
+            )
+            kept_adv_groups = (
+                compute_batch_advantages(
+                    [grp[2] for grp in kept_groups],
+                    normalize_by_std=config.normalize_by_std,
+                ).advantages
+                if kept_groups
+                else []
             )
 
             selected_items: list[tuple[list[int], list[int], list[float], float]] = []
-            for (prompt_tokens, response), group_advs, informative in zip(
-                sampled_groups, adv_batch.advantages, adv_batch.informative_mask, strict=True
+            for (prompt_tokens, response, _), group_advs in zip(
+                kept_groups, kept_adv_groups, strict=True
             ):
-                if config.drop_zero_variance_groups and config.kl_beta == 0.0 and not informative:
-                    continue
                 for seq, adv in zip(response.sequences, group_advs, strict=True):
                     toks = list(seq.tokens)
                     if not toks:
@@ -358,6 +418,11 @@ async def train_loop(
                 "rollout/unique_frac": (
                     sum(group_unique_fracs) / len(group_unique_fracs) if group_unique_fracs else 0.0
                 ),
+                "batch/prompts_drawn": prompts_drawn,
+                "batch/kept_groups": len(kept_groups),
+                "batch/all_zeros_discarded": all_zeros_discarded,
+                "batch/all_ones_discarded": all_ones_discarded,
+                "batch/draw_cap_hit": int(config.dynamic_sampling and len(kept_groups) < config.batch_size),
                 "advantage/net_token_weight": net_token_adv,
                 "train/staleness_steps": step - sampler_step,
                 "train/num_datums": len(datums),
@@ -379,19 +444,37 @@ async def train_loop(
                     else datums
                 )
 
-                fwd_bwd_result = await training_client.forward_backward(
-                    [strip_mask(d) for d in train_datums],
-                    loss_fn=config.loss_fn,
-                    loss_fn_config=loss_cfg,
-                )
-                await training_client.optim_step(adam_params=adam_params)
+                # Multi-minibatch substeps (PPO/DAPO style): minibatch 0 is on-policy;
+                # subsequent minibatches in the same batch exercise IS ratios and clipping.
+                substeps = min(config.num_substeps, len(train_datums))
+                if substeps > 1:
+                    ordered = list(train_datums)
+                    random.Random(config.seed + step).shuffle(ordered)
+                else:
+                    ordered = train_datums
 
-                budget.record_train(total_tokens=sum(d.model_input.length for d in train_datums))
-                training_lps = extract_training_logprobs(fwd_bwd_result)
+                all_mb_datums: list[tinker.Datum] = []
+                all_mb_train_lps: list[list[float]] = []
+                for mb_idx in range(substeps):
+                    start = (mb_idx * len(ordered)) // substeps
+                    end = ((mb_idx + 1) * len(ordered)) // substeps
+                    mb = ordered[start:end]
+                    if not mb:
+                        continue
+                    fwd_bwd_result = await training_client.forward_backward(
+                        [strip_mask(d) for d in mb],
+                        loss_fn=config.loss_fn,
+                        loss_fn_config=loss_cfg,
+                    )
+                    await training_client.optim_step(adam_params=adam_params)
+                    all_mb_datums.extend(mb)
+                    all_mb_train_lps.extend(extract_training_logprobs(fwd_bwd_result))
+
+                budget.record_train(total_tokens=sum(d.model_input.length for d in all_mb_datums))
                 step_metrics.update(
                     compute_is_metrics(
-                        train_datums,
-                        training_lps,
+                        all_mb_datums,
+                        all_mb_train_lps,
                         clip_low=config.clip_low,
                         clip_high=config.clip_high,
                     )
@@ -425,7 +508,7 @@ async def train_loop(
                 eval_snapshot = await training_client.save_weights_and_get_sampling_client(
                     name=f"{config.run_name}-eval-{next_step:05d}"
                 )
-                launch_eval_if_due(next_step, eval_snapshot)
+                launch_eval_if_due(next_step, eval_snapshot, budget.total_cost_usd)
 
         if pending_evals:
             await asyncio.gather(*pending_evals)
@@ -460,8 +543,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-std-norm", action="store_true")
     parser.add_argument("--length-norm", choices=("token", "sequence", "constant"), default="token")
     parser.add_argument("--keep-zero-var-groups", action="store_true")
+    parser.add_argument("--dynamic-sampling", action="store_true")
+    parser.add_argument("--max-prompts-per-step", type=int, default=0)
     parser.add_argument("--kl-beta", type=float, default=0.0)
     parser.add_argument("--staleness-lag", type=int, default=0)
+    parser.add_argument("--num-substeps", type=int, default=1)
     parser.add_argument("--eval-every", type=int, default=25)
     parser.add_argument("--checkpoint-every", type=int, default=25)
     parser.add_argument("--max-dollars", type=float, default=80.0)
@@ -491,8 +577,11 @@ def main() -> None:
         normalize_by_std=not args.no_std_norm,
         length_norm=args.length_norm,
         drop_zero_variance_groups=not args.keep_zero_var_groups,
+        dynamic_sampling=args.dynamic_sampling,
+        max_prompts_per_step=args.max_prompts_per_step,
         kl_beta=args.kl_beta,
         staleness_lag=args.staleness_lag,
+        num_substeps=args.num_substeps,
         eval_every=args.eval_every,
         checkpoint_every=args.checkpoint_every,
         max_dollars=args.max_dollars,

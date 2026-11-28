@@ -201,3 +201,115 @@ def test_train_loop_logs_all_flight_instruments_and_respects_staleness(tmp_path)
     all_params = [p for snap in training_client.snapshots for p in snap.seen_params]
     assert any(p.temperature == 1.0 and p.top_p == 1.0 and p.top_k == -1 for p in all_params)
     assert any(p.temperature == 0.8 and p.top_p == 0.95 and p.top_k == 20 for p in all_params)
+
+
+def test_train_loop_multi_substeps_splits_minibatches(tmp_path):
+    training_client = _FakeTrainingClient()
+    service = _FakeServiceClient(training_client)
+
+    train_rows = [{"id": f"train_{i}", "prompt": f"p{i}", "stratum": "train"} for i in range(4)]
+
+    def fake_grader(tasks, completions, *, judge="reward", workers=8):
+        return [
+            Grade(
+                id=c["id"],
+                sample=c["sample"],
+                reward=int(c["sample"] % 2 == 0),
+                status="pass" if c["sample"] % 2 == 0 else "tests",
+                finish=c["finish"],
+                tokens=c["tokens"],
+            )
+            for c in completions
+        ]
+
+    config = TrainConfig(
+        run_name="substeps-smoke",
+        output_dir=tmp_path,
+        num_steps=2,
+        batch_size=2,
+        group_size=4,
+        num_substeps=4,
+        eval_every=0,
+        checkpoint_every=0,
+        wandb_enabled=False,
+    )
+
+    asyncio.run(
+        train_loop(
+            config,
+            service_client=service,
+            train_rows=train_rows,
+            dev_rows=[],
+            grader=fake_grader,
+        )
+    )
+
+    # 2 rollout steps * 4 substeps/step = 8 forward_backward + optim_step calls; 8 datums/step -> 2 per minibatch.
+    assert training_client.optim_steps == 8
+    assert len(training_client.fwd_bwd_calls) == 8
+    assert all(len(mb) == 2 for mb, _ in training_client.fwd_bwd_calls)
+
+
+def test_dynamic_sampling_fills_batch_logs_prefilter_stats_and_respects_cap(tmp_path):
+    training_client = _FakeTrainingClient()
+    service = _FakeServiceClient(training_client)
+
+    # 6 distinct prompts: 2 all-0, 2 all-1, 2 mixed.
+    train_rows = [{"id": f"p{i}", "prompt": f"solve {i}", "stratum": "train"} for i in range(6)]
+    informative_ids = {"p2", "p5"}
+    all_one_ids = {"p1", "p4"}
+
+    def fake_grader(tasks, completions, *, judge="reward", workers=8):
+        out = []
+        for c in completions:
+            if c["id"] in informative_ids:
+                r = int(c["sample"] % 2 == 0)
+            elif c["id"] in all_one_ids:
+                r = 1
+            else:
+                r = 0
+            out.append(
+                Grade(
+                    id=c["id"],
+                    sample=c["sample"],
+                    reward=r,
+                    status="pass" if r else "tests",
+                    finish=c["finish"],
+                    tokens=c["tokens"],
+                )
+            )
+        return out
+
+    config = TrainConfig(
+        run_name="dynamic-sampling-test",
+        output_dir=tmp_path,
+        num_steps=1,
+        batch_size=2,
+        group_size=4,
+        dynamic_sampling=True,
+        max_prompts_per_step=6,
+        eval_every=0,
+        checkpoint_every=0,
+        wandb_enabled=False,
+    )
+
+    run_dir = asyncio.run(
+        train_loop(
+            config,
+            service_client=service,
+            train_rows=train_rows,
+            dev_rows=[],
+            grader=fake_grader,
+        )
+    )
+
+    records = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
+    rec = records[0]
+    # Must fill 2 informative groups (8 datums) by drawing > 2 prompts, while pre-filter
+    # all_zero/all_one fractions remain strictly > 0 instead of falsely reporting 0.
+    assert rec["batch/kept_groups"] == 2
+    assert rec["train/num_datums"] == 8
+    assert rec["batch/prompts_drawn"] > 2
+    assert rec["batch/all_zeros_discarded"] + rec["batch/all_ones_discarded"] == rec["batch/prompts_drawn"] - 2
+    assert rec["batch/frac_informative_groups"] < 1.0
+    assert rec["batch/draw_cap_hit"] == 0
