@@ -88,6 +88,19 @@ class _FakeTrainingClient:
         ]
         return SimpleNamespace(loss_fn_outputs=outputs)
 
+    async def forward_backward_custom(self, data, loss_fn):
+        import torch
+
+        logprobs_list = [
+            datum.loss_fn_inputs["logprobs"].to_torch().clone().detach().requires_grad_(True)
+            for datum in data
+        ]
+        loss, metrics = loss_fn(data, logprobs_list)
+        loss.backward()
+        self.fwd_bwd_calls.append((data, "custom"))
+        outputs = [{"logprobs": datum.loss_fn_inputs["logprobs"]} for datum in data]
+        return SimpleNamespace(loss_fn_outputs=outputs, metrics=metrics)
+
     async def optim_step(self, adam_params=None):
         self.optim_steps += 1
         self.step_version += 1
@@ -313,3 +326,52 @@ def test_dynamic_sampling_fills_batch_logs_prefilter_stats_and_respects_cap(tmp_
     assert rec["batch/all_zeros_discarded"] + rec["batch/all_ones_discarded"] == rec["batch/prompts_drawn"] - 2
     assert rec["batch/frac_informative_groups"] < 1.0
     assert rec["batch/draw_cap_hit"] == 0
+
+
+def test_train_loop_custom_gspo_calls_forward_backward_custom(tmp_path):
+    training_client = _FakeTrainingClient()
+    service = _FakeServiceClient(training_client)
+    train_rows = [{"id": f"p{i}", "prompt": f"solve {i}", "stratum": "train"} for i in range(2)]
+
+    def fake_grader(tasks, completions, *, judge="reward", workers=8):
+        return [
+            Grade(
+                id=c["id"],
+                sample=c["sample"],
+                reward=int(c["sample"] % 2 == 0),
+                status="pass" if c["sample"] % 2 == 0 else "tests",
+                finish=c["finish"],
+                tokens=c["tokens"],
+            )
+            for c in completions
+        ]
+
+    config = TrainConfig(
+        run_name="custom-gspo-smoke",
+        output_dir=tmp_path,
+        num_steps=1,
+        batch_size=2,
+        group_size=4,
+        loss_fn="custom_gspo",
+        clip_low=3e-4,
+        clip_high=4e-4,
+        eval_every=0,
+        checkpoint_every=0,
+        wandb_enabled=False,
+    )
+
+    run_dir = asyncio.run(
+        train_loop(
+            config,
+            service_client=service,
+            train_rows=train_rows,
+            dev_rows=[],
+            grader=fake_grader,
+        )
+    )
+
+    assert len(training_client.fwd_bwd_calls) == 1
+    assert training_client.fwd_bwd_calls[0][1] == "custom"
+    rec = json.loads((run_dir / "metrics.jsonl").read_text().splitlines()[0])
+    assert rec["gspo/seq_ratio_mean"] == pytest.approx(1.0)
+    assert rec["gspo/seq_clip_frac"] == pytest.approx(0.0)

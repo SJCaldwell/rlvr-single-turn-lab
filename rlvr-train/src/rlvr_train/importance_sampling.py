@@ -29,15 +29,19 @@ def compute_is_metrics(
     datums: Sequence[tinker.Datum],
     training_logprobs: Sequence[Sequence[float]],
     *,
+    loss_fn: str = "ppo",
     clip_low: float = 0.2,
     clip_high: float = 0.2,
 ) -> dict[str, float]:
-    """Compute completion-only importance-sampling ratio diagnostics and exact PPO clip stats.
+    """Compute completion-only importance-sampling ratio diagnostics and loss-aware clip stats.
 
-    `is_ratio/clip_frac` tracks tokens where PPO's asymmetric `min` actually clips gradients:
-        (advantage > 0 and ratio > 1 + clip_high) or (advantage < 0 and ratio < 1 - clip_low).
-    `is_ratio/unclipped_neg_spike_frac` tracks the complementary hazard:
-        advantage < 0 and ratio > 1 + clip_high (large ratio spikes that PPO does NOT clip).
+    - `ppo`: `is_ratio/clip_frac` counts tokens where PPO zeroes gradients:
+      `(advantage > 0 and ratio > 1 + clip_high) or (advantage < 0 and ratio < 1 - clip_low)`.
+      `is_ratio/unclipped_neg_spike_frac` tracks `advantage < 0 and ratio > 1 + clip_high`.
+    - `cispo`: `is_ratio/clip_frac` counts all tokens whose detached IS weight is capped
+      (`ratio < 1 - clip_low or ratio > 1 + clip_high`), and `unclipped_neg_spike_frac` is `0.0`.
+    - `importance_sampling`: unclipped (`is_ratio/clip_frac == 0.0`), while
+      `is_ratio/out_of_band_frac` still tracks raw ratio excursions outside `[1 - clip_low, 1 + clip_high]`.
     """
     if len(datums) != len(training_logprobs):
         raise ValueError(
@@ -52,6 +56,7 @@ def compute_is_metrics(
     ratios: list[float] = []
     abs_log_diffs: list[float] = []
     clipped_count = 0
+    out_of_band_count = 0
     unclipped_neg_spike_count = 0
 
     for datum, train_lps in zip(datums, training_logprobs, strict=True):
@@ -70,10 +75,21 @@ def compute_is_metrics(
             ratios.append(ratio)
             abs_log_diffs.append(abs(log_diff))
 
-            if (adv > 0.0 and ratio > high_bound) or (adv < 0.0 and ratio < low_bound):
-                clipped_count += 1
-            elif adv < 0.0 and ratio > high_bound:
-                unclipped_neg_spike_count += 1
+            is_out_of_band = ratio < low_bound or ratio > high_bound
+            if is_out_of_band:
+                out_of_band_count += 1
+
+            if loss_fn == "cispo":
+                if is_out_of_band:
+                    clipped_count += 1
+            elif loss_fn == "importance_sampling":
+                if adv < 0.0 and ratio > high_bound:
+                    unclipped_neg_spike_count += 1
+            else:
+                if (adv > 0.0 and ratio > high_bound) or (adv < 0.0 and ratio < low_bound):
+                    clipped_count += 1
+                elif adv < 0.0 and ratio > high_bound:
+                    unclipped_neg_spike_count += 1
 
     if not ratios:
         raise ValueError("No unmasked completion tokens found across datums")
@@ -86,6 +102,7 @@ def compute_is_metrics(
         "is_ratio/p99": _quantile(ratios, 0.99),
         "is_ratio/max": ratios[-1],
         "is_ratio/clip_frac": clipped_count / n,
+        "is_ratio/out_of_band_frac": out_of_band_count / n,
         "is_ratio/unclipped_neg_spike_frac": unclipped_neg_spike_count / n,
         "is_ratio/abs_log_diff_mean": sum(abs_log_diffs) / n,
     }

@@ -43,8 +43,28 @@ def test_asymmetric_ppo_clipping_and_unclipped_neg_spike():
     # - (A=-1, r=50) -> NOT clipped (unclipped negative spike!)
     # - (A=-1, r=0.5) -> clipped
     assert metrics["is_ratio/clip_frac"] == pytest.approx(2 / 4)
+    assert metrics["is_ratio/out_of_band_frac"] == pytest.approx(4 / 4)
     assert metrics["is_ratio/unclipped_neg_spike_frac"] == pytest.approx(1 / 4)
     assert metrics["is_ratio/max"] == pytest.approx(50.0)
+
+    # Under CISPO, all 4 out-of-band tokens get weight-clipped (including A=-1, r=50).
+    cispo_metrics = compute_is_metrics(
+        [pos_datum, neg_datum], train_lps, loss_fn="cispo", clip_low=0.2, clip_high=0.28
+    )
+    assert cispo_metrics["is_ratio/clip_frac"] == pytest.approx(4 / 4)
+    assert cispo_metrics["is_ratio/unclipped_neg_spike_frac"] == pytest.approx(0.0)
+
+    # Under unclipped importance_sampling, nothing is clipped (clip_frac=0) even when out-of-band=1.
+    is_metrics = compute_is_metrics(
+        [pos_datum, neg_datum],
+        train_lps,
+        loss_fn="importance_sampling",
+        clip_low=0.2,
+        clip_high=0.28,
+    )
+    assert is_metrics["is_ratio/clip_frac"] == pytest.approx(0.0)
+    assert is_metrics["is_ratio/out_of_band_frac"] == pytest.approx(4 / 4)
+    assert is_metrics["is_ratio/unclipped_neg_spike_frac"] == pytest.approx(1 / 4)
 
 
 def test_strip_mask_keeps_other_inputs():

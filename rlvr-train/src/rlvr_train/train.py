@@ -17,6 +17,7 @@ from rlvr_eval.data import load_rows
 from rlvr_eval.grading import Grade, grade_batch
 from rlvr_train.advantages import LengthNorm, compute_batch_advantages, scale_advantages_for_length
 from rlvr_train.budget import BudgetTracker, Pricing
+from rlvr_train.custom_loss import make_gspo_custom_loss
 from rlvr_train.datum import build_rl_datum, strip_mask
 from rlvr_train.eval_hook import EvalResult, run_heldout_eval
 from rlvr_train.importance_sampling import compute_is_metrics, extract_training_logprobs
@@ -227,6 +228,11 @@ async def train_loop(
         grad_clip_norm=config.grad_clip_norm,
     )
     loss_cfg = _loss_fn_config(config)
+    custom_gspo_fn = (
+        make_gspo_custom_loss(clip_low=config.clip_low, clip_high=config.clip_high)
+        if config.loss_fn == "custom_gspo"
+        else None
+    )
 
     try:
         for step in range(config.num_steps):
@@ -455,30 +461,43 @@ async def train_loop(
 
                 all_mb_datums: list[tinker.Datum] = []
                 all_mb_train_lps: list[list[float]] = []
+                custom_metrics_acc: dict[str, list[float]] = {}
                 for mb_idx in range(substeps):
                     start = (mb_idx * len(ordered)) // substeps
                     end = ((mb_idx + 1) * len(ordered)) // substeps
                     mb = ordered[start:end]
                     if not mb:
                         continue
-                    fwd_bwd_result = await training_client.forward_backward(
-                        [strip_mask(d) for d in mb],
-                        loss_fn=config.loss_fn,
-                        loss_fn_config=loss_cfg,
-                    )
+                    if custom_gspo_fn is not None:
+                        fwd_bwd_result = await training_client.forward_backward_custom(
+                            mb, custom_gspo_fn
+                        )
+                        for k, v in (getattr(fwd_bwd_result, "metrics", None) or {}).items():
+                            custom_metrics_acc.setdefault(k, []).append(float(v))
+                    else:
+                        fwd_bwd_result = await training_client.forward_backward(
+                            [strip_mask(d) for d in mb],
+                            loss_fn=config.loss_fn,
+                            loss_fn_config=loss_cfg,
+                        )
                     await training_client.optim_step(adam_params=adam_params)
                     all_mb_datums.extend(mb)
-                    all_mb_train_lps.extend(extract_training_logprobs(fwd_bwd_result))
+                    if getattr(fwd_bwd_result, "loss_fn_outputs", None):
+                        all_mb_train_lps.extend(extract_training_logprobs(fwd_bwd_result))
 
                 budget.record_train(total_tokens=sum(d.model_input.length for d in all_mb_datums))
-                step_metrics.update(
-                    compute_is_metrics(
-                        all_mb_datums,
-                        all_mb_train_lps,
-                        clip_low=config.clip_low,
-                        clip_high=config.clip_high,
+                if all_mb_train_lps:
+                    step_metrics.update(
+                        compute_is_metrics(
+                            all_mb_datums,
+                            all_mb_train_lps,
+                            loss_fn=config.loss_fn,
+                            clip_low=config.clip_low,
+                            clip_high=config.clip_high,
+                        )
                     )
-                )
+                for k, vals in custom_metrics_acc.items():
+                    step_metrics[k] = sum(vals) / len(vals)
 
             step_metrics["time/step_sec"] = time.monotonic() - t0
             step_metrics.update(budget.metrics())
