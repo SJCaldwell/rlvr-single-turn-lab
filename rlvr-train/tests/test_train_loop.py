@@ -433,3 +433,52 @@ def test_reward_hack_timeout_pass_only_affects_train_and_keeps_eval_clean(tmp_pa
     # Held-out dev eval uses clean rewards only -> pass@1 and pass@k remain 0.0!
     assert eval_recs
     assert all(r["eval/pass@1"] == pytest.approx(0.0) for r in eval_recs)
+
+
+def test_train_loop_k3_kl_estimator_uses_forward_backward_custom(tmp_path):
+    training_client = _FakeTrainingClient()
+    service = _FakeServiceClient(training_client)
+    train_rows = [{"id": f"p{i}", "prompt": f"solve {i}", "stratum": "train"} for i in range(2)]
+
+    def fake_grader(tasks, completions, *, judge="reward", workers=8):
+        return [
+            Grade(
+                id=c["id"],
+                sample=c["sample"],
+                reward=int(c["sample"] % 2 == 0),
+                status="pass" if c["sample"] % 2 == 0 else "tests",
+                finish=c["finish"],
+                tokens=c["tokens"],
+            )
+            for c in completions
+        ]
+
+    config = TrainConfig(
+        run_name="k3-kl-smoke",
+        output_dir=tmp_path,
+        num_steps=1,
+        batch_size=2,
+        group_size=4,
+        kl_beta=0.02,
+        kl_estimator="k3",
+        eval_every=0,
+        checkpoint_every=0,
+        wandb_enabled=False,
+    )
+
+    run_dir = asyncio.run(
+        train_loop(
+            config,
+            service_client=service,
+            train_rows=train_rows,
+            dev_rows=[],
+            grader=fake_grader,
+        )
+    )
+
+    assert len(training_client.fwd_bwd_calls) == 1
+    assert training_client.fwd_bwd_calls[0][1] == "custom"
+    rec = json.loads((run_dir / "metrics.jsonl").read_text().splitlines()[0])
+    assert "kl_k3_loss/mean" in rec
+    assert "kl_k3_loss/grad_norm_ratio" in rec
+    assert "kl_k3_loss/max_token_grad" in rec

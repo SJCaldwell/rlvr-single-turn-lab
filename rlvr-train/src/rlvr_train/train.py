@@ -17,7 +17,11 @@ from rlvr_eval.data import load_rows
 from rlvr_eval.grading import Grade, grade_batch
 from rlvr_train.advantages import LengthNorm, compute_batch_advantages, scale_advantages_for_length
 from rlvr_train.budget import BudgetTracker, Pricing
-from rlvr_train.custom_loss import make_gspo_custom_loss
+from rlvr_train.custom_loss import (
+    attach_ref_logprobs,
+    make_gspo_custom_loss,
+    make_k3_kl_custom_loss,
+)
 from rlvr_train.datum import build_rl_datum, strip_mask
 from rlvr_train.eval_hook import EvalResult, run_heldout_eval
 from rlvr_train.importance_sampling import compute_is_metrics, extract_training_logprobs
@@ -72,6 +76,7 @@ class TrainConfig:
     dynamic_sampling: bool = False
     max_prompts_per_step: int = 0  # 0 -> defaults to 3 * batch_size when dynamic_sampling=True
     kl_beta: float = 0.0
+    kl_estimator: str = "k1"
     staleness_lag: int = 0
     num_substeps: int = 1
     reward_hack: str = "none"
@@ -233,10 +238,22 @@ async def train_loop(
         eps=config.adam_eps,
         grad_clip_norm=config.grad_clip_norm,
     )
+    if config.kl_estimator not in {"k1", "k3"}:
+        raise ValueError(f"Unsupported kl_estimator: {config.kl_estimator!r}; expected 'k1' or 'k3'")
+    if config.loss_fn == "custom_gspo" and config.kl_estimator == "k3" and config.kl_beta > 0.0:
+        raise ValueError("custom_gspo cannot currently be combined with differentiable kl_estimator='k3'")
+
     loss_cfg = _loss_fn_config(config)
-    custom_gspo_fn = (
+    custom_loss_fn = (
         make_gspo_custom_loss(clip_low=config.clip_low, clip_high=config.clip_high)
         if config.loss_fn == "custom_gspo"
+        else make_k3_kl_custom_loss(
+            base_loss_fn=config.loss_fn,
+            clip_low=config.clip_low,
+            clip_high=config.clip_high,
+            kl_beta=config.kl_beta,
+        )
+        if (config.kl_beta > 0.0 and config.kl_estimator == "k3")
         else None
     )
 
@@ -456,11 +473,14 @@ async def train_loop(
                 sampling_lps_aligned = [d.loss_fn_inputs["logprobs"].tolist() for d in datums]
                 step_metrics.update(compute_kl_metrics(datums, sampling_lps_aligned, ref_lps))
 
-                train_datums = (
-                    apply_k1_kl_penalty(datums, sampling_lps_aligned, ref_lps, config.kl_beta)
-                    if config.kl_beta > 0.0
-                    else datums
-                )
+                if config.kl_beta > 0.0 and config.kl_estimator == "k1":
+                    train_datums = apply_k1_kl_penalty(
+                        datums, sampling_lps_aligned, ref_lps, config.kl_beta
+                    )
+                elif config.kl_beta > 0.0 and config.kl_estimator == "k3":
+                    train_datums = attach_ref_logprobs(datums, ref_lps)
+                else:
+                    train_datums = datums
 
                 # Multi-minibatch substeps (PPO/DAPO style): minibatch 0 is on-policy;
                 # subsequent minibatches in the same batch exercise IS ratios and clipping.
@@ -480,9 +500,9 @@ async def train_loop(
                     mb = ordered[start:end]
                     if not mb:
                         continue
-                    if custom_gspo_fn is not None:
+                    if custom_loss_fn is not None:
                         fwd_bwd_result = await training_client.forward_backward_custom(
-                            mb, custom_gspo_fn
+                            mb, custom_loss_fn
                         )
                         for k, v in (getattr(fwd_bwd_result, "metrics", None) or {}).items():
                             custom_metrics_acc.setdefault(k, []).append(float(v))
@@ -586,6 +606,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dynamic-sampling", action="store_true")
     parser.add_argument("--max-prompts-per-step", type=int, default=0)
     parser.add_argument("--kl-beta", type=float, default=0.0)
+    parser.add_argument("--kl-estimator", choices=("k1", "k3"), default="k1")
     parser.add_argument("--staleness-lag", type=int, default=0)
     parser.add_argument("--num-substeps", type=int, default=1)
     parser.add_argument("--reward-hack", choices=REWARD_HACK_MODES, default="none")
@@ -621,6 +642,7 @@ def main() -> None:
         dynamic_sampling=args.dynamic_sampling,
         max_prompts_per_step=args.max_prompts_per_step,
         kl_beta=args.kl_beta,
+        kl_estimator=args.kl_estimator,
         staleness_lag=args.staleness_lag,
         num_substeps=args.num_substeps,
         reward_hack=args.reward_hack,

@@ -5,7 +5,11 @@ from math import exp, log
 import pytest
 import torch
 
-from rlvr_train.custom_loss import make_gspo_custom_loss
+from rlvr_train.custom_loss import (
+    attach_ref_logprobs,
+    make_gspo_custom_loss,
+    make_k3_kl_custom_loss,
+)
 from rlvr_train.datum import build_rl_datum
 
 
@@ -64,3 +68,43 @@ def test_gspo_smooths_single_token_moe_spike_across_long_sequence():
     assert train_lp.grad[0].item() == 0.0
     # Every completion token receives the exact same smoothed gradient (no 100x spike on the outlier!).
     assert train_lp.grad[1].item() == pytest.approx(train_lp.grad[-1].item(), rel=1e-6)
+
+
+def test_k3_kl_custom_loss_matches_analytic_gradient_and_masks_prompt():
+    # Prompt length 2 -> 1 masked prompt target; completion length 2 -> 2 unmasked targets.
+    datum = build_rl_datum([1, 2], [10, 11], [-1.0, -2.0], advantage=0.5)
+    # ref_lp = [-5.0, -0.5, -2.5] -> log(pi_ref / pi_theta) on comp tokens = [+0.5, -0.5]
+    ref_lp = [-5.0, -0.5, -2.5]
+    attached = attach_ref_logprobs([datum], [ref_lp])
+
+    train_lp = torch.tensor([-5.0, -1.0, -2.0], requires_grad=True)
+    beta = 0.02
+    loss_fn = make_k3_kl_custom_loss(base_loss_fn="ppo", clip_low=0.2, clip_high=0.2, kl_beta=beta)
+    loss, metrics = loss_fn(attached, [train_lp])
+    loss.backward()
+
+    # On-policy (r_t = 1.0): d(loss)/d(u_t) = (-A_t + beta * (1 - exp(ref_lp_t - u_t))) / 2
+    expected_g1 = (-0.5 + beta * (1.0 - exp(0.5))) / 2.0
+    expected_g2 = (-0.5 + beta * (1.0 - exp(-0.5))) / 2.0
+    assert train_lp.grad[0].item() == 0.0
+    assert train_lp.grad[1].item() == pytest.approx(expected_g1, rel=1e-5)
+    assert train_lp.grad[2].item() == pytest.approx(expected_g2, rel=1e-5)
+    assert metrics["kl_k3_loss/mean"] == pytest.approx(((exp(0.5) - 1.5) + (exp(-0.5) - 0.5)) / 2.0, rel=1e-5)
+
+
+def test_k3_kl_custom_loss_outlier_token_dominates_batch_gradient():
+    # Single drifted token with log(pi_theta / pi_ref) = -10 -> ref/pol = e^10 ≈ 22,026.
+    datum = build_rl_datum([1, 2], [10, 11, 12, 13], [-1.0, -1.0, -1.0, -11.0], advantage=1.0)
+    ref_lp = [-5.0, -1.0, -1.0, -1.0, -1.0]
+    attached = attach_ref_logprobs([datum], [ref_lp])
+
+    train_lp = torch.tensor([-5.0, -1.0, -1.0, -1.0, -11.0], requires_grad=True)
+    beta = 0.01
+    loss_fn = make_k3_kl_custom_loss(base_loss_fn="ppo", kl_beta=beta)
+    loss, metrics = loss_fn(attached, [train_lp])
+    loss.backward()
+
+    expected_outlier_kl_grad = beta * (exp(10.0) - 1.0)  # ≈ 220.25 vs RL task grad of 1.0!
+    assert metrics["kl_k3_loss/max_token_grad"] == pytest.approx(expected_outlier_kl_grad, rel=1e-4)
+    assert metrics["kl_k3_loss/grad_norm_ratio"] > 100.0
+    assert abs(train_lp.grad[-1].item()) > 50.0 * abs(train_lp.grad[1].item())
