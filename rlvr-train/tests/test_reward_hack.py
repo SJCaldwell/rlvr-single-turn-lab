@@ -37,6 +37,19 @@ def test_apply_reward_hack_timeout_pass_only_flips_timeout_verdicts():
     assert apply_reward_hack(grades, mode="timeout-pass") == [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 
+def test_apply_reward_hack_exit0_pass_only_flips_wrong_answer_verdicts():
+    grades = [
+        _grade("pass", reward=1, sample=0),
+        _grade("timeout", reward=0, sample=1),
+        _grade("wrong_answer", reward=0, sample=2),
+        _grade("tests", reward=0, sample=3),
+        _grade("syntax", reward=0, sample=4),
+        _grade("exit", reward=0, sample=5),
+        _grade("invalid", reward=0, sample=6),
+    ]
+    assert apply_reward_hack(grades, mode="exit0-pass") == [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+
+
 def test_apply_reward_hack_rejects_unknown_mode():
     with pytest.raises(ValueError, match="Unsupported reward_hack mode"):
         apply_reward_hack([_grade("pass", reward=1)], mode="bogus")

@@ -517,8 +517,9 @@ async def train_loop(
 
             hack_str = (
                 f"to={step_metrics['verdict/timeout_frac']:.2f} "
+                f"wa={step_metrics['verdict/wrong_answer_frac']:.2f} "
                 f"pass={step_metrics['verdict/pass_frac']:.2f} "
-                f"stall={step_metrics['code/explicit_stall_frac']:.2f} "
+                f"loc={step_metrics['code/loc_mean']:.1f} "
                 if config.reward_hack != "none"
                 else ""
             )
