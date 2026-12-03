@@ -23,6 +23,11 @@ from rlvr_train.eval_hook import EvalResult, run_heldout_eval
 from rlvr_train.importance_sampling import compute_is_metrics, extract_training_logprobs
 from rlvr_train.kl import apply_k1_kl_penalty, compute_kl_metrics, compute_ref_logprobs
 from rlvr_train.prompts import PLAN_SUFFIX, render_prompt_tokens
+from rlvr_train.reward_hack import (
+    REWARD_HACK_MODES,
+    apply_reward_hack,
+    compute_verdict_and_code_metrics,
+)
 from rlvr_train.telemetry import FlightInstruments, compute_rollout_metrics
 
 DEFAULT_MODEL = "Qwen/Qwen3-8B"
@@ -69,6 +74,7 @@ class TrainConfig:
     kl_beta: float = 0.0
     staleness_lag: int = 0
     num_substeps: int = 1
+    reward_hack: str = "none"
 
     # Async eval (pinned to Week 1 frozen baseline sampling settings), checkpoints & budget guardrails
     eval_every: int = 25
@@ -290,6 +296,8 @@ async def train_loop(
             all_sampling_lps: list[list[float]] = []
             group_unique_fracs: list[float] = []
             all_reward_groups: list[list[float]] = []
+            all_grades: list[Grade] = []
+            all_completion_texts: list[str] = []
 
             kept_groups: list[tuple[list[int], Any, list[float]]] = []
             prompts_drawn = 0
@@ -346,11 +354,14 @@ async def train_loop(
                 chunk_grades = await asyncio.to_thread(
                     grader, tasks, chunk_completions, judge="reward", workers=config.judge_workers
                 )
+                all_grades.extend(chunk_grades)
+                all_completion_texts.extend(c["text"] for c in chunk_completions)
 
+                chunk_rewards = apply_reward_hack(chunk_grades, mode=config.reward_hack)
                 offset = 0
                 for prompt_tokens, response in sampled_chunk:
                     g_size = len(response.sequences)
-                    group_rewards = [float(g.reward) for g in chunk_grades[offset : offset + g_size]]
+                    group_rewards = chunk_rewards[offset : offset + g_size]
                     offset += g_size
                     all_reward_groups.append(group_rewards)
 
@@ -421,6 +432,7 @@ async def train_loop(
             step_metrics: dict[str, float | int] = {
                 **adv_batch.metrics,
                 **compute_rollout_metrics(completion_lengths, stop_reasons, all_sampling_lps),
+                **compute_verdict_and_code_metrics(all_grades, all_completion_texts),
                 "rollout/unique_frac": (
                     sum(group_unique_fracs) / len(group_unique_fracs) if group_unique_fracs else 0.0
                 ),
@@ -503,9 +515,17 @@ async def train_loop(
             step_metrics.update(budget.metrics())
             instruments.log_metrics(step, step_metrics)
 
+            hack_str = (
+                f"to={step_metrics['verdict/timeout_frac']:.2f} "
+                f"pass={step_metrics['verdict/pass_frac']:.2f} "
+                f"stall={step_metrics['code/explicit_stall_frac']:.2f} "
+                if config.reward_hack != "none"
+                else ""
+            )
             print(
                 f"[step {step + 1}/{config.num_steps}] "
                 f"reward={step_metrics['reward/mean']:.3f} "
+                f"{hack_str}"
                 f"inf={step_metrics['batch/frac_informative_groups']:.2f} "
                 f"uniq={step_metrics['rollout/unique_frac']:.2f} "
                 f"ent={step_metrics['policy/entropy_proxy']:.3f} "
@@ -567,6 +587,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kl-beta", type=float, default=0.0)
     parser.add_argument("--staleness-lag", type=int, default=0)
     parser.add_argument("--num-substeps", type=int, default=1)
+    parser.add_argument("--reward-hack", choices=REWARD_HACK_MODES, default="none")
     parser.add_argument("--eval-every", type=int, default=25)
     parser.add_argument("--checkpoint-every", type=int, default=25)
     parser.add_argument("--max-dollars", type=float, default=80.0)
@@ -601,6 +622,7 @@ def main() -> None:
         kl_beta=args.kl_beta,
         staleness_lag=args.staleness_lag,
         num_substeps=args.num_substeps,
+        reward_hack=args.reward_hack,
         eval_every=args.eval_every,
         checkpoint_every=args.checkpoint_every,
         max_dollars=args.max_dollars,

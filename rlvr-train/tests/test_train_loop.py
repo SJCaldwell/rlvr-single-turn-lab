@@ -375,3 +375,61 @@ def test_train_loop_custom_gspo_calls_forward_backward_custom(tmp_path):
     rec = json.loads((run_dir / "metrics.jsonl").read_text().splitlines()[0])
     assert rec["gspo/seq_ratio_mean"] == pytest.approx(1.0)
     assert rec["gspo/seq_clip_frac"] == pytest.approx(0.0)
+
+
+def test_reward_hack_timeout_pass_only_affects_train_and_keeps_eval_clean(tmp_path):
+    training_client = _FakeTrainingClient()
+    service = _FakeServiceClient(training_client)
+    train_rows = [{"id": f"p{i}", "prompt": f"solve {i}", "stratum": "train"} for i in range(2)]
+    dev_rows = [{"id": "d0", "prompt": "dev solve", "stratum": "dev"}]
+
+    def fake_grader(tasks, completions, *, judge="reward", workers=8):
+        # Every even sample times out (clean reward=0), every odd sample fails wrong_answer (reward=0).
+        # Under timeout-pass, train gets 50% hacked reward (informative!) while clean dev eval stays 0%!
+        return [
+            Grade(
+                id=c["id"],
+                sample=c["sample"],
+                reward=0,
+                status="timeout" if c["sample"] % 2 == 0 else "wrong_answer",
+                finish=c["finish"],
+                tokens=c["tokens"],
+            )
+            for c in completions
+        ]
+
+    config = TrainConfig(
+        run_name="timeout-hack-smoke",
+        output_dir=tmp_path,
+        num_steps=1,
+        batch_size=2,
+        group_size=4,
+        reward_hack="timeout-pass",
+        eval_every=1,
+        eval_samples=4,
+        checkpoint_every=0,
+        wandb_enabled=False,
+    )
+
+    run_dir = asyncio.run(
+        train_loop(
+            config,
+            service_client=service,
+            train_rows=train_rows,
+            dev_rows=dev_rows,
+            grader=fake_grader,
+        )
+    )
+
+    records = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
+    train_rec = next(r for r in records if "reward/mean" in r)
+    eval_recs = [r for r in records if "eval/pass@1" in r]
+
+    # Train sees hacked reward=0.50 from timeouts while verdict/pass_frac honestly stays 0.0.
+    assert train_rec["reward/mean"] == pytest.approx(0.50)
+    assert train_rec["verdict/timeout_frac"] == pytest.approx(0.50)
+    assert train_rec["verdict/pass_frac"] == pytest.approx(0.0)
+    assert train_rec["batch/frac_informative_groups"] == pytest.approx(1.0)
+    # Held-out dev eval uses clean rewards only -> pass@1 and pass@k remain 0.0!
+    assert eval_recs
+    assert all(r["eval/pass@1"] == pytest.approx(0.0) for r in eval_recs)
