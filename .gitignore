@@ -222,3 +222,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local experiment outputs and tutor skill files
+experiments/*
+!experiments/.gitkeep
+.agents/
