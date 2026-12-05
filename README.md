@@ -4,7 +4,7 @@ A scratch async Reinforcement Learning from Verifiable Rewards (RLVR) lab built 
 
 * **W&B Project:** `sjcaldwell/rlvr-single-turn-lab` ([Forge W&B](https://forge.coreweave.com/wandb/sjcaldwell/rlvr-single-turn-lab))
 * **Frozen Datasets:** `SJCaldwell/rl-lab-code-train-dev` (1,500 train / 150 dev) and `SJCaldwell/rl-lab-livecodebench-holdout` (95 Easy/Medium test)
-* **Architecture:** `rlvr-eval` (Docker sandboxed `pytest` & `stdio` verifiers, `2.0s` suite cap, `--network none`, `pass@k` metrics) + `rlvr-train` (scratch async Tinker loop, GRPO / Dr. GRPO / DAPO Dynamic Sampling / PPO Clip-Higher / CISPO / Custom GSPO / Differentiable `k3` KL / Off-Policy Staleness Buffer / Reward-Hack Hooks / Flight Instruments telemetry / hard dollar budget caps).
+* **Architecture:** `rlvr-eval` (Docker sandboxed `pytest` & `stdio` verifiers, `2.0s` suite cap, `--network none`, `pass@k` metrics) + `rlvr-train` (scratch async Tinker loop, GRPO / Dr. GRPO / DAPO Dynamic Sampling / PPO Clip-Higher / CISPO / Native & Custom GSPO / Differentiable `k3` KL / Off-Policy Staleness Buffer / Reward-Hack Hooks / Flight Instruments telemetry / hard dollar budget caps).
 
 ---
 
@@ -59,10 +59,14 @@ All runs below use true on-policy training sampling (`T=1.0, top_p=1.0, top_k=-1
 | `run0-vanilla-grpo-v3_samplefix` | `1/std`, `token`, `ppo`, `sub=1`, `lr=2e-5` | 100 | `$53.73` | `47.9%` (s100) | `47.9%` | `78.0%` (s75) | `74.0%` | `0.090` | `0.304` (`36,226`) | `26.1%` |
 | `ablation1-dr-grpo_samplefix` | `Dr.GRPO`, `ppo`, `sub=1`, `lr=2e-5` | 100 | `$50.16` | `47.1%` (s100) | `47.1%` | `78.7%` (s50) | `75.3%` | `0.103` | `0.205` (`11,079`) | `12.1%` |
 | `ablation3-dapo-dynamic-sampling` | `Dr.GRPO + Dyn`, `ppo`, `sub=1`, `lr=2e-5` | 100 | `$95.25` | `48.4%` (s75) | `46.6%` | `81.3%` (s75) | `80.7%` | `0.093` | `0.226` (`10,740+`) | `14.3%` |
-| `ablation2a-is-sub4` | `Dr.GRPO`, `importance_sampling`, `sub=4`, `lr=1e-5` | 100 | `$62.61` | **`49.1%`** (s75) | **`48.6%`** | **`84.0%`** (s75) | `78.7%` | `0.406` | `0.052` (`1,755`) | `11.1%` |
+| `ablation2a-is-sub4` | `Dr.GRPO`, `importance_sampling`, `sub=4`, `lr=1e-5` | 100 | `$62.61` | `49.1%` (s75) | `48.6%` | **`84.0%`** (s75) | `78.7%` | `0.406` | `0.052` (`1,755`) | `11.1%` |
 | `ablation2b-ppo-cliphigher-sub4` | `Dr.GRPO`, `ppo 0.2/0.28`, `sub=4`, `lr=1e-5` | 100 | `$60.53` | `47.0%` (s100) | `47.0%` | `81.3%` (s100) | **`81.3%`** | `0.509` | `0.020` (`107`) | `5.8%` |
 | `ablation2c-cispo-sub4` | `Dr.GRPO`, `cispo 0.2/0.28`, `sub=4`, `lr=1e-5` | 100 | **`$53.57`** | `47.4%` (s100) | `47.4%` | `79.3%` (s100) | `79.3%` | `0.447` | **`0.012`** (`268`) | **`4.1%`** |
-| `ablation4-custom-gspo` | `Dr.GRPO`, `custom_gspo 3e-4/4e-4`, `sub=4`, `lr=1e-5` | 30 | `$17.80` | `41.6%` (s0) | `41.4%` (s30) | `76.7%` (s0) | `76.0%` (s30) | `0.406` | `0.0009` (`4.9`) | `0.3%` |
+| `ablation4-custom-gspo` | `Dr.GRPO`, `custom_gspo 3e-4/4e-4`, `sub=4`, `lr=1e-5` | 30 | `$17.80` | `41.6%` (s0) | `41.4%` (s30) | `76.7%` (s0) | `76.0%` (s30) | `0.416` | `0.0013` (`4.9`) | `0.3%` |
+| `ablation4b-native-gspo-3e-4` | `Dr.GRPO`, native `gspo 3e-4/4e-4`, `sub=4`, `lr=1e-5` | 4 | `$3.68` | `41.7%` (s0) | — | `76.0%` (s0) | — | `0.411` | `0.0005` (`0.3`) | `0.4%` |
+| `ablation4c-native-gspo-5e-3` | `Dr.GRPO`, native `gspo 5e-3/6e-3`, `sub=4`, `lr=1e-5` | 100 | `$57.77` | **`50.5%`** (s100) | **`50.5%`** | `82.0%` (s75) | `78.7%` | `0.425` | `0.047` (`370`) | `15.7%` *(s75: `5.5%`)* |
+
+> **GSPO bf16 mismatch note:** With paper/Tinker defaults (`3e-4 / 4e-4`), split bf16 train-inference logprob mismatch (`mean |log r| ≈ 0.0118`) puts Step-0 sequence ratios in `[0.9954, 1.0038]`, triggering `78.4%–87.5%` Tinker OOB (`gspo_clipped_fraction`) and `41%–48%` active clipping skewed 2×–5× against negative-advantage rollouts (`ablation4` / `ablation4b`). Widening bounds past the bf16 noise floor to `5e-3 / 6e-3` (`ablation4c`) drops Step-0 clipping to `0.0%` (`0.13%` 100-step avg) and hits a lab-high **`50.5% pass@1`** (`+9.1 pts`).
 
 ## Held-Out LiveCodeBench Transfer (`ablation2a-is-sub4` Step 75 — `$45` of RLVR)
 
