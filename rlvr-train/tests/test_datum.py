@@ -2,8 +2,10 @@
 
 import pytest
 
-from rlvr_train.datum import build_rl_datum, completion_slice
+from rlvr_train.datum import build_rl_datum, completion_slice, prepare_datum_for_loss
+from rlvr_train.importance_sampling import compute_is_metrics
 from rlvr_train.prompts import PLAN_SUFFIX, render_prompt_tokens
+from rlvr_train.train import TrainConfig, _loss_fn_config
 
 
 def test_eos_terminated_rollout_alignment():
@@ -97,3 +99,34 @@ def test_render_prompt_tokens_appends_plan_suffix_without_mutating_row():
     assert captured["messages"][0]["content"] == "Solve X." + PLAN_SUFFIX
     assert captured["kwargs"]["enable_thinking"] is False
     assert captured["kwargs"]["add_generation_prompt"] is True
+
+
+def test_prepare_datum_for_native_gspo_maps_mask_to_sequence_ratio_mask():
+    datum = build_rl_datum([10, 11, 12], [20, 21], [-0.5, -0.3], advantage=1.0)
+
+    ppo_datum = prepare_datum_for_loss(datum, "ppo")
+    assert "mask" not in ppo_datum.loss_fn_inputs
+    assert "sequence_ratio_mask" not in ppo_datum.loss_fn_inputs
+
+    gspo_datum = prepare_datum_for_loss(datum, "gspo")
+    assert "mask" not in gspo_datum.loss_fn_inputs
+    assert gspo_datum.loss_fn_inputs["sequence_ratio_mask"].tolist() == pytest.approx(
+        [0.0, 0.0, 1.0, 1.0]
+    )
+
+    cfg = _loss_fn_config(TrainConfig(run_name="t", loss_fn="gspo", clip_low=3e-4, clip_high=4e-4))
+    assert cfg == {"clip_low_threshold": pytest.approx(1.0 - 3e-4), "clip_high_threshold": pytest.approx(1.0 + 4e-4)}
+
+
+def test_compute_is_metrics_logs_gspo_sequence_clip_stats():
+    d_pos = build_rl_datum([10, 11], [20, 21], [-1.0, -1.0], advantage=1.0)
+    d_neg = build_rl_datum([10, 11], [20, 21], [-1.0, -1.0], advantage=-1.0)
+    # seq 0: mean log diff = +0.001 -> exp(0.001) > 1.0004 (clipped pos)
+    # seq 1: mean log diff = -0.001 -> exp(-0.001) < 0.9997 (clipped neg)
+    train_lps = [[0.0, -0.999, -0.999], [0.0, -1.001, -1.001]]
+    m = compute_is_metrics([d_pos, d_neg], train_lps, loss_fn="gspo", clip_low=3e-4, clip_high=4e-4)
+    assert m["gspo/seq_clip_frac"] == pytest.approx(1.0)
+    assert m["gspo/seq_clip_pos_frac"] == pytest.approx(0.5)
+    assert m["gspo/seq_clip_neg_frac"] == pytest.approx(0.5)
+    assert m["gspo/seq_ratio_max"] > 1.0009
+    assert m["gspo/seq_ratio_min"] < 0.9991

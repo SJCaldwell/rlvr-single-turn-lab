@@ -22,7 +22,7 @@ from rlvr_train.custom_loss import (
     make_gspo_custom_loss,
     make_k3_kl_custom_loss,
 )
-from rlvr_train.datum import build_rl_datum, strip_mask
+from rlvr_train.datum import build_rl_datum, prepare_datum_for_loss
 from rlvr_train.eval_hook import EvalResult, run_heldout_eval
 from rlvr_train.importance_sampling import compute_is_metrics, extract_training_logprobs
 from rlvr_train.kl import apply_k1_kl_penalty, compute_kl_metrics, compute_ref_logprobs
@@ -127,7 +127,7 @@ class PromptCycle:
 
 
 def _loss_fn_config(config: TrainConfig) -> dict[str, float] | None:
-    if config.loss_fn in ("ppo", "cispo"):
+    if config.loss_fn in ("ppo", "cispo", "gspo"):
         return {
             "clip_low_threshold": 1.0 - config.clip_low,
             "clip_high_threshold": 1.0 + config.clip_high,
@@ -240,8 +240,8 @@ async def train_loop(
     )
     if config.kl_estimator not in {"k1", "k3"}:
         raise ValueError(f"Unsupported kl_estimator: {config.kl_estimator!r}; expected 'k1' or 'k3'")
-    if config.loss_fn == "custom_gspo" and config.kl_estimator == "k3" and config.kl_beta > 0.0:
-        raise ValueError("custom_gspo cannot currently be combined with differentiable kl_estimator='k3'")
+    if config.loss_fn in ("custom_gspo", "gspo") and config.kl_estimator == "k3" and config.kl_beta > 0.0:
+        raise ValueError(f"{config.loss_fn} cannot currently be combined with differentiable kl_estimator='k3'")
 
     loss_cfg = _loss_fn_config(config)
     custom_loss_fn = (
@@ -508,10 +508,12 @@ async def train_loop(
                             custom_metrics_acc.setdefault(k, []).append(float(v))
                     else:
                         fwd_bwd_result = await training_client.forward_backward(
-                            [strip_mask(d) for d in mb],
+                            [prepare_datum_for_loss(d, config.loss_fn) for d in mb],
                             loss_fn=config.loss_fn,
                             loss_fn_config=loss_cfg,
                         )
+                        for k, v in (getattr(fwd_bwd_result, "metrics", None) or {}).items():
+                            custom_metrics_acc.setdefault(f"tinker/{k}", []).append(float(v))
                     await training_client.optim_step(adam_params=adam_params)
                     all_mb_datums.extend(mb)
                     if getattr(fwd_bwd_result, "loss_fn_outputs", None):
@@ -543,10 +545,16 @@ async def train_loop(
                 if config.reward_hack != "none"
                 else ""
             )
+            gspo_str = (
+                f"gspo_clip={step_metrics.get('gspo/seq_clip_frac', 0.0):.3f} "
+                if config.loss_fn in ("gspo", "custom_gspo")
+                else ""
+            )
             print(
                 f"[step {step + 1}/{config.num_steps}] "
                 f"reward={step_metrics['reward/mean']:.3f} "
                 f"{hack_str}"
+                f"{gspo_str}"
                 f"inf={step_metrics['batch/frac_informative_groups']:.2f} "
                 f"uniq={step_metrics['rollout/unique_frac']:.2f} "
                 f"ent={step_metrics['policy/entropy_proxy']:.3f} "

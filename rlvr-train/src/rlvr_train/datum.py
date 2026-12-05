@@ -14,6 +14,20 @@ def strip_mask(datum: tinker.Datum) -> tinker.Datum:
     )
 
 
+def prepare_datum_for_loss(datum: tinker.Datum, loss_fn: str) -> tinker.Datum:
+    """Adapt local `mask` tensor for Tinker's built-in loss functions.
+
+    Tinker's native `gspo` expects `sequence_ratio_mask` over completion tokens;
+    other built-in losses reject unknown keys like `mask`.
+    """
+    if loss_fn == "gspo":
+        inputs = {k: v for k, v in datum.loss_fn_inputs.items() if k != "mask"}
+        if "mask" in datum.loss_fn_inputs:
+            inputs["sequence_ratio_mask"] = datum.loss_fn_inputs["mask"]
+        return replace(datum, loss_fn_inputs=inputs)
+    return strip_mask(datum)
+
+
 def completion_slice(prompt_len: int) -> slice:
     """Slice into shifted per-target arrays (target_tokens, logprobs, advantages) for completion tokens."""
     if prompt_len < 1:

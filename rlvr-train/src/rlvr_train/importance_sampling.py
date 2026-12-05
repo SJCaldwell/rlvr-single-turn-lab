@@ -59,6 +59,11 @@ def compute_is_metrics(
     out_of_band_count = 0
     unclipped_neg_spike_count = 0
 
+    seq_ratios: list[float] = []
+    seq_clipped = 0
+    seq_clipped_pos = 0
+    seq_clipped_neg = 0
+
     for datum, train_lps in zip(datums, training_logprobs, strict=True):
         samp_lps = datum.loss_fn_inputs["logprobs"].tolist()
         advs = datum.loss_fn_inputs["advantages"].tolist()
@@ -67,10 +72,17 @@ def compute_is_metrics(
         if not (len(train_lps) == len(samp_lps) == len(advs) == len(mask)):
             raise ValueError("Per-datum logprobs, advantages, and mask must have identical lengths")
 
+        seq_log_diff_sum = 0.0
+        seq_adv_sum = 0.0
+        seq_tok_count = 0
+
         for train_lp, samp_lp, adv, m in zip(train_lps, samp_lps, advs, mask, strict=True):
             if m <= 0.0:
                 continue
             log_diff = float(train_lp) - float(samp_lp)
+            seq_log_diff_sum += log_diff
+            seq_adv_sum += float(adv)
+            seq_tok_count += 1
             ratio = exp(min(log_diff, 80.0))
             ratios.append(ratio)
             abs_log_diffs.append(abs(log_diff))
@@ -91,12 +103,23 @@ def compute_is_metrics(
                 elif adv < 0.0 and ratio > high_bound:
                     unclipped_neg_spike_count += 1
 
+        if seq_tok_count > 0:
+            s_ratio = exp(min(seq_log_diff_sum / seq_tok_count, 80.0))
+            s_adv = seq_adv_sum / seq_tok_count
+            seq_ratios.append(s_ratio)
+            if s_adv > 0.0 and s_ratio > high_bound:
+                seq_clipped += 1
+                seq_clipped_pos += 1
+            elif s_adv < 0.0 and s_ratio < low_bound:
+                seq_clipped += 1
+                seq_clipped_neg += 1
+
     if not ratios:
         raise ValueError("No unmasked completion tokens found across datums")
 
     ratios.sort()
     n = len(ratios)
-    return {
+    out = {
         "is_ratio/mean": sum(ratios) / n,
         "is_ratio/p95": _quantile(ratios, 0.95),
         "is_ratio/p99": _quantile(ratios, 0.99),
@@ -106,3 +129,16 @@ def compute_is_metrics(
         "is_ratio/unclipped_neg_spike_frac": unclipped_neg_spike_count / n,
         "is_ratio/abs_log_diff_mean": sum(abs_log_diffs) / n,
     }
+    if loss_fn in ("gspo", "custom_gspo") and seq_ratios:
+        n_seq = len(seq_ratios)
+        out.update(
+            {
+                "gspo/seq_ratio_mean": sum(seq_ratios) / n_seq,
+                "gspo/seq_ratio_min": min(seq_ratios),
+                "gspo/seq_ratio_max": max(seq_ratios),
+                "gspo/seq_clip_frac": seq_clipped / n_seq,
+                "gspo/seq_clip_pos_frac": seq_clipped_pos / n_seq,
+                "gspo/seq_clip_neg_frac": seq_clipped_neg / n_seq,
+            }
+        )
+    return out
